@@ -62,7 +62,7 @@ def main(cfg: DictConfig):
         train_dataset, 
         batch_size=cfg.training.batch_size, 
         shuffle=True, 
-        num_workers=4,        
+        num_workers=16,        
         pin_memory=True       
     )
 
