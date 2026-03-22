@@ -127,35 +127,40 @@ def main(cfg: DictConfig):
             model.eval()
             val_loss, val_pos, val_cat = 0.0, 0.0, 0.0
             
+            num_val_passes = 10 
+            
             with torch.no_grad():
-                pbar_val = tqdm(val_loader, desc=f"Val Ep {epoch}/{epochs}", leave=False)
-                for batch in pbar_val:
-                    batch = batch.to(device)
-                    is_lig = batch.is_ligand
-                    
-                    pos_1 = batch.pos[is_lig]
-                    pos_0 = batch.x0_pos[is_lig].clone()
-                    x_1 = F.one_hot(batch.x[is_lig], num_classes=num_lig_cls).float()
-                    x_0 = batch.x0_cat[is_lig].clone()
-                    b_lig = batch.batch[is_lig]
+                pbar_val = tqdm(range(num_val_passes), desc=f"Val Ep {epoch}/{epochs} (MC: 10)", leave=False)
+                for _ in pbar_val:
+                    for batch in val_loader:
+                        batch = batch.to(device)
+                        is_lig = batch.is_ligand
+                        
+                        pos_1 = batch.pos[is_lig]
+                        pos_0 = batch.x0_pos[is_lig].clone()
+                        x_1 = F.one_hot(batch.x[is_lig], num_classes=num_lig_cls).float()
+                        x_0 = batch.x0_cat[is_lig].clone()
+                        b_lig = batch.batch[is_lig]
 
-                    pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
+                        pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
 
-                    batch.x0_pos = batch.x0_pos.clone()
-                    batch.x0_pos[is_lig] = pos_t
-                    batch.x0_cat = batch.x0_cat.clone()
-                    batch.x0_cat[is_lig] = x_t_type
+                        batch.x0_pos = batch.x0_pos.clone()
+                        batch.x0_pos[is_lig] = pos_t
+                        batch.x0_cat = batch.x0_cat.clone()
+                        batch.x0_cat[is_lig] = x_t_type
 
-                    x1_pred, type_logits = model(batch, t_batch)
-                    _, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig])
+                        x1_pred, type_logits = model(batch, t_batch)
+                        _, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig])
 
-                    val_loss += metrics['loss_total']
-                    val_pos += metrics['loss_pos']
-                    val_cat += metrics['loss_cat']
+                        val_loss += metrics['loss_total']
+                        val_pos += metrics['loss_pos']
+                        val_cat += metrics['loss_cat']
 
-            avg_val_loss = val_loss / len(val_loader)
-            avg_val_pos = val_pos / len(val_loader)
-            avg_val_cat = val_cat / len(val_loader)
+            total_val_batches = len(val_loader) * num_val_passes
+            
+            avg_val_loss = val_loss / total_val_batches
+            avg_val_pos = val_pos / total_val_batches
+            avg_val_cat = val_cat / total_val_batches
             
             wandb.log({
                 "epoch": epoch, 
