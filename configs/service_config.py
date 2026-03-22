@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     graph_radius: float = 12.0
     max_neighbors: int = 300
     protein_atoms: list = ["C", "N", "O", "S"]
+    ligand_atoms: list = ["6", "7", "8", "9", "15", "16", "17", "35", "53"]
 
     checkpoint_path: str = "checkpoints/best_model.pt"
     num_steps_solver: int = 50
