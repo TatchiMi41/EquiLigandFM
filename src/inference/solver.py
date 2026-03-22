@@ -48,9 +48,6 @@ class EulerSolver:
             else:
                 num_ligand_atoms = int(self.sample_num_atoms())
 
-        prot_center = protein_pos.mean(dim=0, keepdim=True)
-        protein_pos_centered = protein_pos - prot_center
-
         num_ligand_classes = self.model.type_predictor[-1].out_features
 
         if fixed_noise_pos is not None:
@@ -72,12 +69,11 @@ class EulerSolver:
         is_ligand[:num_ligand_atoms] = True
 
         batch_idx = torch.zeros(N_tot, dtype=torch.long, device=device)
-
         x_total = torch.zeros(N_tot, dtype=torch.long, device=device)
         x_total[~is_ligand] = protein_types
 
         pos_total = torch.zeros((N_tot, 3), device=device)
-        pos_total[~is_ligand] = protein_pos_centered
+        pos_total[~is_ligand] = protein_pos 
 
         final_x1_pred = None
         final_s_pred = None
@@ -92,7 +88,7 @@ class EulerSolver:
 
                 x0_pos_total = torch.zeros((N_tot, 3), device=device)
                 x0_pos_total[is_ligand] = x_t
-                x0_pos_total[~is_ligand] = protein_pos_centered
+                x0_pos_total[~is_ligand] = protein_pos
 
                 batch_data = Data(
                     pos=pos_total, x0_pos=x0_pos_total, x=x_total,
@@ -111,7 +107,7 @@ class EulerSolver:
                 with torch.enable_grad():
                     x_t_energy = x_t.detach().requires_grad_(True)
                     x1_hat = x_t_energy + (1.0 - t_val) * v_pred.detach()
-                    steric_energy = self.compute_steric_potential(x1_hat, protein_pos_centered)
+                    steric_energy = self.compute_steric_potential(x1_hat, protein_pos)
 
                     if steric_energy.item() > 0:
                         physics_force = torch.autograd.grad(outputs=steric_energy, inputs=x_t_energy)[0]
@@ -135,6 +131,6 @@ class EulerSolver:
 
         final_type_indices = torch.argmax(final_s_pred, dim=-1)
         
-        x1_clean = final_x1_pred + prot_center 
+        x1_clean = final_x1_pred
 
         return x1_clean, final_type_indices

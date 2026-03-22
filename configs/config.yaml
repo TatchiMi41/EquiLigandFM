@@ -1,12 +1,6 @@
 defaults:
   - _self_
 
-app:
-  title: "EquiLiganFM Service"
-  version: "0.1.0"
-  host: "0.0.0.0"
-  port: 8000
-
 data:
   ligand_atoms: ["6", "7", "8", "9", "15", "16", "17", "35", "53"] # C, N, O, F, P, S, Cl, Br, I
   protein_atoms: ["C", "N", "O", "S"]

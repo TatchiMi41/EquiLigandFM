@@ -4,7 +4,6 @@ import torch.nn.functional as F
 from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 import wandb
-
 import hydra
 from omegaconf import DictConfig, OmegaConf
 from hydra.utils import to_absolute_path
@@ -19,22 +18,16 @@ from src.utils.atomic_features import build_atom_mapping
 @hydra.main(version_base="1.3", config_path="../../configs", config_name="config")
 def main(cfg: DictConfig):
     config_dict = OmegaConf.to_container(cfg, resolve=True)
-    
-    wandb.init(
-        project=cfg.training.project_name, 
-        config=config_dict, 
-        name="EquiLigandFM_Cluster_Train"
-    )
+    wandb.init(project=cfg.training.project_name, config=config_dict, name="EquiLigandFM_Cluster")
     
     device = torch.device(cfg.model.device if torch.cuda.is_available() else "cpu")
-    print(f"🔥 Запуск кластерного обучения. Устройство: {device}")
+    print(f"🔥 Запуск обучения. Устройство: {device}")
 
     lmdb_path = to_absolute_path(cfg.data.lmdb_path)
     split_file = to_absolute_path(cfg.data.split_file)
     checkpoint_path = to_absolute_path(cfg.model.checkpoint_path)
 
     ligand_elements = [int(x) for x in cfg.data.ligand_atoms]
-    
     prot_symbol_to_num = {"C": 6, "N": 7, "O": 8, "S": 16}
     protein_elements = [prot_symbol_to_num.get(x, 6) for x in cfg.data.protein_atoms]
 
@@ -46,65 +39,61 @@ def main(cfg: DictConfig):
     try:
         split_data = torch.load(split_file)
         train_keys = split_data['train'] if isinstance(split_data, dict) else split_data
+        
+        val_keys = split_data.get('test', []) if isinstance(split_data, dict) else []
+        if len(val_keys) == 0:
+            val_keys = split_data.get('val', []) if isinstance(split_data, dict) else []
     except Exception as e:
-        print(f"⚠️ Ошибка чтения файла сплита {split_file}: {e}. Остановка.")
+        print(f"⚠️ Ошибка чтения файла сплита: {e}. Остановка.")
         return
 
     train_dataset = CrossDockedLMDBDataset(
-        db_path=lmdb_path, 
-        keys=train_keys, 
-        ligand_elements=ligand_elements,
-        protein_elements=protein_elements,
-        transform=ot_transform
+        db_path=lmdb_path, keys=train_keys, 
+        ligand_elements=ligand_elements, protein_elements=protein_elements, transform=ot_transform
+    )
+    val_dataset = CrossDockedLMDBDataset(
+        db_path=lmdb_path, keys=val_keys, 
+        ligand_elements=ligand_elements, protein_elements=protein_elements, transform=ot_transform
     )
     
     train_loader = DataLoader(
-        train_dataset, 
-        batch_size=cfg.training.batch_size, 
-        shuffle=True, 
-        num_workers=16,        
-        pin_memory=True       
+        train_dataset, batch_size=cfg.training.batch_size, shuffle=True, 
+        num_workers=24, pin_memory=True, prefetch_factor=4, persistent_workers=True
+    )
+    
+    val_loader = DataLoader(
+        val_dataset, batch_size=cfg.training.batch_size, shuffle=False, 
+        num_workers=8, pin_memory=True, prefetch_factor=2, persistent_workers=True
     )
 
-    print(f"📦 Размер датасета: {len(train_dataset)} комплексов. Размер батча: {cfg.training.batch_size}")
+    print(f"📦 Train комплексов: {len(train_dataset)} | Val комплексов: {len(val_dataset)}")
 
     model = EquivariantFlowNet(
-        hidden_dim=cfg.model.hidden_dim,
-        num_ligand_classes=num_lig_cls,
-        num_protein_classes=num_prot_cls,
-        num_layers=cfg.model.num_layers,
-        max_radius=cfg.model.graph_radius
+        hidden_dim=cfg.model.hidden_dim, num_ligand_classes=num_lig_cls,
+        num_protein_classes=num_prot_cls, num_layers=cfg.model.num_layers, max_radius=cfg.model.graph_radius
     ).to(device)
 
     matcher = OTFlowMatcher(sigma_min=1e-4).to(device)
     criterion = FlowMatchingLoss(cat_weight=cfg.training.lambda_type).to(device)
-    
-    optimizer = torch.optim.AdamW(
-        model.parameters(), 
-        lr=float(cfg.training.learning_rate), 
-        weight_decay=1e-4
-    )
-
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.training.learning_rate), weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.training.epochs, eta_min=1e-6)
 
     os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
-    best_loss = float('inf')
+    best_val_loss = float('inf')
     epochs = cfg.training.epochs
 
     for epoch in range(1, epochs + 1):
         model.train()
         epoch_loss, epoch_pos, epoch_cat = 0.0, 0.0, 0.0
         
-        pbar = tqdm(train_loader, desc=f"Эпоха {epoch}/{epochs}")
+        pbar = tqdm(train_loader, desc=f"Train Ep {epoch}/{epochs}")
         for batch in pbar:
             batch = batch.to(device)
             optimizer.zero_grad()
 
             is_lig = batch.is_ligand
-            
             pos_1 = batch.pos[is_lig]
             pos_0 = batch.x0_pos[is_lig].clone()
-            
             x_1 = F.one_hot(batch.x[is_lig], num_classes=num_lig_cls).float()
             x_0 = batch.x0_cat[is_lig].clone()
             b_lig = batch.batch[is_lig]
@@ -113,7 +102,6 @@ def main(cfg: DictConfig):
 
             batch.x0_pos = batch.x0_pos.clone()
             batch.x0_pos[is_lig] = pos_t
-            
             batch.x0_cat = batch.x0_cat.clone()
             batch.x0_cat[is_lig] = x_t_type
 
@@ -121,50 +109,83 @@ def main(cfg: DictConfig):
 
             loss_total, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig])
             loss_total.backward()
-            
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            
             optimizer.step()
 
             epoch_loss += metrics['loss_total']
             epoch_pos += metrics['loss_pos']
             epoch_cat += metrics['loss_cat']
-
-            pbar.set_postfix({
-                "L": f"{metrics['loss_total']:.3f}", 
-                "Pos": f"{metrics['loss_pos']:.3f}"
-            })
-
-            wandb.log({
-                "train/step_loss_total": metrics['loss_total'],
-                "train/step_loss_pos": metrics['loss_pos'],
-                "train/step_loss_cat": metrics['loss_cat']
-            })
+            pbar.set_postfix({"L": f"{metrics['loss_total']:.3f}"})
 
         scheduler.step()
         current_lr = scheduler.get_last_lr()[0]
+        avg_train_loss = epoch_loss / len(train_loader)
+        avg_train_pos = epoch_pos / len(train_loader)
+        avg_train_cat = epoch_cat / len(train_loader)
 
-        avg_loss = epoch_loss / len(train_loader)
-        avg_pos = epoch_pos / len(train_loader)
-        avg_cat = epoch_cat / len(train_loader)
-        
-        wandb.log({
-            "epoch": epoch, 
-            "train/epoch_loss": avg_loss,
-            "train/epoch_pos": avg_pos,
-            "train/epoch_cat": avg_cat,
-            "train/learning_rate": current_lr
-        })
-        
-        print(f"✅ Эпоха {epoch} | Total: {avg_loss:.4f} | Pos: {avg_pos:.4f} | Cat: {avg_cat:.4f} | LR: {current_lr:.2e}")
+        if len(val_loader) > 0:
+            model.eval()
+            val_loss, val_pos, val_cat = 0.0, 0.0, 0.0
+            
+            with torch.no_grad():
+                pbar_val = tqdm(val_loader, desc=f"Val Ep {epoch}/{epochs}", leave=False)
+                for batch in pbar_val:
+                    batch = batch.to(device)
+                    is_lig = batch.is_ligand
+                    
+                    pos_1 = batch.pos[is_lig]
+                    pos_0 = batch.x0_pos[is_lig].clone()
+                    x_1 = F.one_hot(batch.x[is_lig], num_classes=num_lig_cls).float()
+                    x_0 = batch.x0_cat[is_lig].clone()
+                    b_lig = batch.batch[is_lig]
 
-        if avg_loss < best_loss:
-            best_loss = avg_loss
-            torch.save(model.state_dict(), checkpoint_path)
-            print(f"💾 Сохранен лучший чекпоинт (Loss: {best_loss:.4f}) -> {checkpoint_path}")
+                    pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
+
+                    batch.x0_pos = batch.x0_pos.clone()
+                    batch.x0_pos[is_lig] = pos_t
+                    batch.x0_cat = batch.x0_cat.clone()
+                    batch.x0_cat[is_lig] = x_t_type
+
+                    x1_pred, type_logits = model(batch, t_batch)
+                    _, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig])
+
+                    val_loss += metrics['loss_total']
+                    val_pos += metrics['loss_pos']
+                    val_cat += metrics['loss_cat']
+
+            avg_val_loss = val_loss / len(val_loader)
+            avg_val_pos = val_pos / len(val_loader)
+            avg_val_cat = val_cat / len(val_loader)
+            
+            wandb.log({
+                "epoch": epoch, 
+                "train/epoch_loss": avg_train_loss, 
+                "train/epoch_pos": avg_train_pos, 
+                "train/epoch_cat": avg_train_cat, 
+                "train/learning_rate": current_lr,
+                "val/epoch_loss": avg_val_loss, 
+                "val/epoch_pos": avg_val_pos, 
+                "val/epoch_cat": avg_val_cat
+            })
+            
+            print(f"✅ Эпоха {epoch} | Train L: {avg_train_loss:.4f} | Val L: {avg_val_loss:.4f} (Pos: {avg_val_pos:.4f}, Cat: {avg_val_cat:.4f})")
+
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                torch.save(model.state_dict(), checkpoint_path)
+                print(f"💾 Улучшение на валидации! Чекпоинт сохранен (Val Loss: {best_val_loss:.4f})")
+        else:
+            wandb.log({
+                "epoch": epoch, 
+                "train/epoch_loss": avg_train_loss,
+                "train/epoch_pos": avg_train_pos, 
+                "train/epoch_cat": avg_train_cat, 
+                "train/learning_rate": current_lr
+            })
+            print(f"✅ Эпоха {epoch} | Train L: {avg_train_loss:.4f}")
 
     wandb.finish()
-    print("🎉 Обучение успешно завершено!")
+    print("🎉 Обучение завершено!")
 
 if __name__ == "__main__":
     main()
