@@ -1,0 +1,37 @@
+defaults:
+  - _self_
+
+app:
+  title: "EquiLiganFM Service"
+  version: "0.1.0"
+  host: "0.0.0.0"
+  port: 8000
+
+data:
+  ligand_atoms: ["6", "7", "8", "9", "15", "16", "17", "35", "53"] # C, N, O, F, P, S, Cl, Br, I
+  protein_atoms: ["C", "N", "O", "S"]
+  lmdb_path: "datasets/crossdocked/lmdb_dir"
+  split_file: "datasets/crossdocked/crossdocked_pocket10_pose_split.pt"
+  num_ligand_classes: 9
+  num_protein_classes: 4
+
+model:
+  checkpoint_path: "checkpoints/best_model.pt"
+  device: "cuda"
+  num_inference_steps: 20
+  hidden_dim: 128 # Уеличиваем размер скрытого слоя для лучшего представления данных
+  num_layers: 6 # Увеличиваем количество слоев для более глубокого обучения
+  graph_radius: 12.0
+  max_neighbors: 32
+
+training:
+  project_name: "EquiLigandFM"
+  batch_size: 16 # Увеличиваем размер батча для более стабильного обучения
+  epochs: 100 # Увеличиваем количество эпох для достижения лучшей сходимости
+  learning_rate: 1e-4 # Уменьшаем скорость обучения для более стабильного обучения
+  lambda_type: 5.0
+  val_check_interval: 10 # Проверяем валидацию каждые 10 шагов
+  
+inference:
+  box_size: 20.0
+  guidance_scale: 1.0

@@ -1,0 +1,33 @@
+services:
+  train_node:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: 41tatchimi/equiligand-fm:latest
+    container_name: eqfm_training_run
+    shm_size: '32gb'
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    working_dir: /workspace
+    volumes:
+      - ./entrypoint.sh:/workspace/entrypoint.sh
+      - ./data:/workspace/data
+      - ./checkpoints:/workspace/checkpoints
+      - ./wandb:/workspace/wandb
+      - ~/.ssh/id_rsa:/root/.ssh/id_rsa
+      - ~/.ssh/id_rsa.pub:/root/.ssh/id_rsa.pub
+    env_file:
+      - .env
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - CUDA_LAUNCH_BLOCKING=0
+      - HYDRA_FULL_ERROR=1
+      - GITHUB_TOKEN=${GITHUB_TOKEN}
+      - WANDB_API_KEY=${WANDB_API_KEY}
+    entrypoint: ["/workspace/entrypoint.sh"]
+    command: ["python", "training/train_cluster.py"]

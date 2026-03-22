@@ -1,0 +1,12 @@
+.git/
+__pycache__/
+venv/
+ui/
+configs/
+datasets/
+inference/
+model_core/
+scripts/
+service/
+training/
+utils/
