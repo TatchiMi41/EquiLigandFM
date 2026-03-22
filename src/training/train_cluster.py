@@ -58,12 +58,12 @@ def main(cfg: DictConfig):
     
     train_loader = DataLoader(
         train_dataset, batch_size=cfg.training.batch_size, shuffle=True, 
-        num_workers=24, pin_memory=True, prefetch_factor=4, persistent_workers=True
+        num_workers=24, pin_memory=False, prefetch_factor=4, persistent_workers=True
     )
     
     val_loader = DataLoader(
         val_dataset, batch_size=cfg.training.batch_size, shuffle=False, 
-        num_workers=8, pin_memory=True, prefetch_factor=2, persistent_workers=True
+        num_workers=8, pin_memory=False, prefetch_factor=2, persistent_workers=True
     )
 
     print(f"📦 Train комплексов: {len(train_dataset)} | Val комплексов: {len(val_dataset)}")
