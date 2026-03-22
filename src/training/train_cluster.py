@@ -58,12 +58,12 @@ def main(cfg: DictConfig):
     
     train_loader = DataLoader(
         train_dataset, batch_size=cfg.training.batch_size, shuffle=True, 
-        num_workers=24, pin_memory=False, prefetch_factor=4, persistent_workers=True
+        num_workers=24, pin_memory=False, prefetch_factor=4, persistent_workers=False
     )
     
     val_loader = DataLoader(
         val_dataset, batch_size=cfg.training.batch_size, shuffle=False, 
-        num_workers=8, pin_memory=False, prefetch_factor=2, persistent_workers=True
+        num_workers=0, pin_memory=False
     )
 
     print(f"📦 Train комплексов: {len(train_dataset)} | Val комплексов: {len(val_dataset)}")
@@ -72,6 +72,13 @@ def main(cfg: DictConfig):
         hidden_dim=cfg.model.hidden_dim, num_ligand_classes=num_lig_cls,
         num_protein_classes=num_prot_cls, num_layers=cfg.model.num_layers, max_radius=cfg.model.graph_radius
     ).to(device)
+
+    if os.path.exists(checkpoint_path):
+        print(f"🔄 Найден чекпоинт! Восстанавливаем веса из {checkpoint_path}")
+        model.load_state_dict(torch.load(checkpoint_path, map_location=device))
+        best_val_loss = 0.6177 
+    else:
+        best_val_loss = float('inf')
 
     matcher = OTFlowMatcher(sigma_min=1e-4).to(device)
     criterion = FlowMatchingLoss(cat_weight=cfg.training.lambda_type).to(device)
@@ -112,9 +119,9 @@ def main(cfg: DictConfig):
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
-            epoch_loss += metrics['loss_total']
-            epoch_pos += metrics['loss_pos']
-            epoch_cat += metrics['loss_cat']
+            epoch_loss += float(metrics['loss_total'])
+            epoch_pos += float(metrics['loss_pos'])
+            epoch_cat += float(metrics['loss_cat'])
             pbar.set_postfix({"L": f"{metrics['loss_total']:.3f}"})
 
         scheduler.step()
