@@ -116,6 +116,9 @@ def main(cfg: DictConfig):
             best_val_loss = 0.6299 
             print("⚠️ Загружен старый формат (только веса). Оптимизатор и LR стартуют с нуля.")
 
+    for param_group in optimizer.param_groups:
+        param_group.setdefault('initial_lr', param_group['lr'])
+
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, 
         T_max=cfg.training.epochs, 
