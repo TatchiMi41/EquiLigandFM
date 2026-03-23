@@ -89,23 +89,36 @@ def main(cfg: DictConfig):
         num_rbf=cfg.model.num_rbf
     ).to(device)
 
-    if os.path.exists(checkpoint_path):
-        print(f"🔄 Найден чекпоинт! Восстанавливаем веса из {checkpoint_path}")
-        model.load_state_dict(torch.load(checkpoint_path, map_location=device))
-        best_val_loss = 0.6299
-    else:
-        best_val_loss = float('inf')
-
     matcher = OTFlowMatcher(sigma_min=1e-4).to(device)
     criterion = FlowMatchingLoss(cat_weight=cfg.training.lambda_type).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.training.learning_rate), weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.training.epochs, eta_min=1e-6)
 
-    os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+    start_epoch = 1
     best_val_loss = float('inf')
+
+    if os.path.exists(checkpoint_path):
+        print(f"🔄 Найден чекпоинт! Читаем файл: {checkpoint_path}")
+        checkpoint = torch.load(checkpoint_path, map_location=device)
+        
+        if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+            model.load_state_dict(checkpoint['model_state_dict'])
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            if scheduler is not None and 'scheduler_state_dict' in checkpoint:
+                scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+            
+            start_epoch = checkpoint.get('epoch', 0) + 1
+            best_val_loss = checkpoint.get('best_val_loss', float('inf'))
+            print(f"✅ Полное восстановление: старт с эпохи {start_epoch}, лучший лосс {best_val_loss:.4f}")
+        else:
+            model.load_state_dict(checkpoint)
+            best_val_loss = 0.7212 
+            print("⚠️ Загружен старый формат (только веса). Оптимизатор и LR стартуют с нуля.")
+
+    os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
     epochs = cfg.training.epochs
 
-    for epoch in range(1, epochs + 1):
+    for epoch in range(start_epoch, epochs + 1):
         model.train()
         epoch_loss, epoch_pos, epoch_cat = 0.0, 0.0, 0.0
         
@@ -200,8 +213,16 @@ def main(cfg: DictConfig):
 
             if avg_val_loss < best_val_loss:
                 best_val_loss = avg_val_loss
-                torch.save(model.state_dict(), checkpoint_path)
-                print(f"💾 Улучшение на валидации! Чекпоинт сохранен (Val Loss: {best_val_loss:.4f})")
+                
+                checkpoint_dict = {
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict() if scheduler is not None else None,
+                    'best_val_loss': best_val_loss
+                }
+                torch.save(checkpoint_dict, checkpoint_path)
+                print(f"💾 Улучшение на валидации! Полный чекпоинт сохранен (Val Loss: {best_val_loss:.4f})")
         else:
             wandb.log({
                 "epoch": epoch, 
