@@ -1,4 +1,6 @@
 import os
+import sys
+import resource
 import torch
 import torch.nn.functional as F
 from torch_geometric.loader import DataLoader
@@ -14,6 +16,15 @@ from src.dataloaders.transforms import OptimalTransportNoiseTransform
 from src.training.loss import FlowMatchingLoss
 from src.training.flow import OTFlowMatcher
 from src.utils.atomic_features import build_atom_mapping
+
+try:
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+except Exception as e:
+    print(f"⚠️ Не удалось поднять ulimit из Python: {e}")
+
+import torch.multiprocessing
+torch.multiprocessing.set_sharing_strategy('file_system')
 
 @hydra.main(version_base="1.3", config_path="../../configs", config_name="config")
 def main(cfg: DictConfig):
@@ -58,7 +69,7 @@ def main(cfg: DictConfig):
     
     train_loader = DataLoader(
         train_dataset, batch_size=cfg.training.batch_size, shuffle=True, 
-        num_workers=24, pin_memory=False, prefetch_factor=4, persistent_workers=False
+        num_workers=8, pin_memory=False, prefetch_factor=2, persistent_workers=True
     )
     
     val_loader = DataLoader(
@@ -81,7 +92,7 @@ def main(cfg: DictConfig):
     if os.path.exists(checkpoint_path):
         print(f"🔄 Найден чекпоинт! Восстанавливаем веса из {checkpoint_path}")
         model.load_state_dict(torch.load(checkpoint_path, map_location=device))
-        best_val_loss = 0.6177 
+        best_val_loss = 0.6299
     else:
         best_val_loss = float('inf')
 
