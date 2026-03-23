@@ -13,12 +13,15 @@ class EquivariantFlowNet(nn.Module):
             num_ligand_classes,
             num_protein_classes,
             num_layers,
-            max_radius=100.0
+            max_radius=12.0,
+            max_neighbors=1000,
+            num_rbf=128
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.max_radius = max_radius
-        self.num_gaussians = 32
+        self.num_gaussians = num_rbf
+        self.max_neighbors = max_neighbors
 
         self.time_embedding = SinusoidalTimeEmbedding(hidden_dim)
         self.time_mlp = nn.Sequential(
@@ -29,7 +32,7 @@ class EquivariantFlowNet(nn.Module):
         self.ligand_node_proj = nn.Linear(num_ligand_classes + hidden_dim, hidden_dim)
         self.protein_node_proj = nn.Linear(num_protein_classes + hidden_dim, hidden_dim)
 
-        self.layers = nn.ModuleList([BipartiteEGNNConv(hidden_dim, num_gaussians=self.num_gaussians) for _ in range(num_layers)])
+        self.layers = nn.ModuleList([BipartiteEGNNConv(hidden_dim, num_gaussians=self.num_gaussians, cutoff=self.max_radius) for _ in range(num_layers)])
         self.type_predictor = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.SiLU(),
@@ -61,14 +64,14 @@ class EquivariantFlowNet(nn.Module):
             pos_ligand, 
             r=1000.0, 
             batch=b_lig, 
-            max_num_neighbors=1000, 
+            max_num_neighbors=self.max_neighbors,
             loop=False
         )
 
         edge_index_pl = radius(
             x=pos_protein, y=pos_ligand,
             r=self.max_radius, batch_x=b_prot, batch_y=b_lig,
-            max_num_neighbors=1000
+            max_num_neighbors=self.max_neighbors
         )
 
         for layer in self.layers:

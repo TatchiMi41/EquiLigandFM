@@ -69,8 +69,13 @@ def main(cfg: DictConfig):
     print(f"📦 Train комплексов: {len(train_dataset)} | Val комплексов: {len(val_dataset)}")
 
     model = EquivariantFlowNet(
-        hidden_dim=cfg.model.hidden_dim, num_ligand_classes=num_lig_cls,
-        num_protein_classes=num_prot_cls, num_layers=cfg.model.num_layers, max_radius=cfg.model.graph_radius
+        hidden_dim=cfg.model.hidden_dim, 
+        num_ligand_classes=num_lig_cls,
+        num_protein_classes=num_prot_cls, 
+        num_layers=cfg.model.num_layers, 
+        max_radius=cfg.model.graph_radius,
+        max_neighbors=cfg.model.max_neighbors,
+        num_rbf=cfg.model.num_rbf
     ).to(device)
 
     if os.path.exists(checkpoint_path):

@@ -12,9 +12,10 @@ class Settings(BaseSettings):
     hidden_dim: int = 128
     num_layers: int = 6
     graph_radius: float = 12.0
-    max_neighbors: int = 300
+    max_neighbors: int = 1000
     protein_atoms: list = ["C", "N", "O", "S"]
     ligand_atoms: list = ["6", "7", "8", "9", "15", "16", "17", "35", "53"]
+    num_rbf: int = 128
 
     checkpoint_path: str = "checkpoints/best_model.pt"
     num_steps_solver: int = 50

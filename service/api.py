@@ -35,7 +35,9 @@ async def lifespan(app: FastAPI):
         num_ligand_classes=num_lig_cls,
         num_protein_classes=num_prot_cls,
         num_layers=settings.num_layers,
-        max_radius=settings.graph_radius
+        max_radius=settings.graph_radius,
+        max_neighbors=settings.max_neighbors,
+        num_rbf=settings.num_rbf
     ).to(device)
 
     if os.path.exists(settings.checkpoint_path):

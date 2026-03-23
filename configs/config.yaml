@@ -16,7 +16,8 @@ model:
   hidden_dim: 128 # Уеличиваем размер скрытого слоя для лучшего представления данных
   num_layers: 6 # Увеличиваем количество слоев для более глубокого обучения
   graph_radius: 12.0
-  max_neighbors: 32
+  max_neighbors: 1000
+  num_rbf: 128
 
 training:
   project_name: "EquiLigandFM"

@@ -24,9 +24,10 @@ class GaussianSmearing(nn.Module):
     
 
 class BipartiteEGNNConv(nn.Module):
-    def __init__(self, hidden_dim, num_gaussians=32):
+    def __init__(self, hidden_dim, num_gaussians=32, cutoff=12.0):
         super().__init__()
-        self.rbf = GaussianSmearing(0.0, 12.0, num_gaussians=num_gaussians)
+        self.cutoff = cutoff
+        self.rbf = GaussianSmearing(0.0, cutoff, num_gaussians=num_gaussians)
         
         self.msg_mlp_ll = nn.Sequential(
             nn.Linear(hidden_dim * 2 + num_gaussians, hidden_dim),
@@ -87,7 +88,7 @@ class BipartiteEGNNConv(nn.Module):
         dir_pl = dist_vec_pl / (dist_pl.unsqueeze(-1))
         rbf_feat_pl = self.rbf(dist_pl)
 
-        env_pl = cosine_cutoff(dist_pl, 12.0).unsqueeze(-1)
+        env_pl = cosine_cutoff(dist_pl, self.cutoff).unsqueeze(-1)
 
         msg_input_pl = torch.cat([h_lig[idx_lig], h_prot[idx_prot], rbf_feat_pl], dim=-1)
         m_ij_pl = self.msg_mlp_pl(msg_input_pl) * env_pl
