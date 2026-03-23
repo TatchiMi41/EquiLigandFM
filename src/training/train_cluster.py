@@ -92,10 +92,11 @@ def main(cfg: DictConfig):
     matcher = OTFlowMatcher(sigma_min=1e-4).to(device)
     criterion = FlowMatchingLoss(cat_weight=cfg.training.lambda_type).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.training.learning_rate), weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.training.epochs, eta_min=1e-6)
+    # scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.training.epochs, eta_min=1e-6)
 
     start_epoch = 1
     best_val_loss = float('inf')
+    resume_epoch = 0
 
     if os.path.exists(checkpoint_path):
         print(f"🔄 Найден чекпоинт! Читаем файл: {checkpoint_path}")
@@ -103,17 +104,29 @@ def main(cfg: DictConfig):
         
         if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
             model.load_state_dict(checkpoint['model_state_dict'])
-            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-            if scheduler is not None and 'scheduler_state_dict' in checkpoint:
-                scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-            
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])            
             start_epoch = checkpoint.get('epoch', 0) + 1
             best_val_loss = checkpoint.get('best_val_loss', float('inf'))
+            resume_epoch = checkpoint.get('epoch', 0)
             print(f"✅ Полное восстановление: старт с эпохи {start_epoch}, лучший лосс {best_val_loss:.4f}")
         else:
             model.load_state_dict(checkpoint)
+            resume_epoch = 20
+            start_epoch = 21
             best_val_loss = 0.6299 
             print("⚠️ Загружен старый формат (только веса). Оптимизатор и LR стартуют с нуля.")
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, 
+        T_max=cfg.training.epochs, 
+        last_epoch=resume_epoch if resume_epoch > 0 else -1
+    )
+
+    if isinstance(checkpoint, dict) and 'scheduler_state_dict' in checkpoint and checkpoint['scheduler_state_dict'] is not None:
+        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+    current_lr = optimizer.param_groups[0]['lr']
+    print(f"📉 Текущий Learning Rate: {current_lr:.2e}")
 
     os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
     epochs = cfg.training.epochs
