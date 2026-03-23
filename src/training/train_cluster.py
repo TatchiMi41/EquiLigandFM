@@ -112,7 +112,7 @@ def main(cfg: DictConfig):
             print(f"✅ Полное восстановление: старт с эпохи {start_epoch}, лучший лосс {best_val_loss:.4f}")
         else:
             model.load_state_dict(checkpoint)
-            best_val_loss = 0.7212 
+            best_val_loss = 0.6299 
             print("⚠️ Загружен старый формат (только веса). Оптимизатор и LR стартуют с нуля.")
 
     os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
