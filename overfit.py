@@ -75,6 +75,8 @@ def main():
 
         pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
 
+        t_atoms_lig = t_batch[b_lig]
+
         batch.x0_pos = pure_noise_pos.clone()
         batch.x0_pos[is_lig] = pos_t
         batch.x0_cat = pure_noise_cat.clone()
@@ -82,7 +84,7 @@ def main():
 
         x1_pred, type_logits = model(batch, t_batch)
 
-        loss_total, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig])
+        loss_total, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig], t_atoms_lig)
 
         loss_total.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)

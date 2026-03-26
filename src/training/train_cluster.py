@@ -152,6 +152,8 @@ def main(cfg: DictConfig):
 
             pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
 
+            t_atoms_lig = t_batch[b_lig]
+
             batch.x0_pos = batch.x0_pos.clone()
             batch.x0_pos[is_lig] = pos_t
             batch.x0_cat = batch.x0_cat.clone()
@@ -159,7 +161,7 @@ def main(cfg: DictConfig):
 
             x1_pred, type_logits = model(batch, t_batch)
 
-            loss_total, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig])
+            loss_total, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig], t_atoms_lig)
             loss_total.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
@@ -196,13 +198,15 @@ def main(cfg: DictConfig):
 
                         pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
 
+                        t_atoms_lig = t_batch[b_lig]
+
                         batch.x0_pos = batch.x0_pos.clone()
                         batch.x0_pos[is_lig] = pos_t
                         batch.x0_cat = batch.x0_cat.clone()
                         batch.x0_cat[is_lig] = x_t_type
 
                         x1_pred, type_logits = model(batch, t_batch)
-                        _, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig])
+                        _, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig], t_atoms_lig)
 
                         val_loss += metrics['loss_total']
                         val_pos += metrics['loss_pos']
