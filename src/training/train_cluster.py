@@ -247,9 +247,9 @@ def main(cfg: DictConfig):
                 print(f"💾 Улучшение на валидации! Полный чекпоинт сохранен (Val Loss: {best_val_loss:.4f})")
 
                 artifact = wandb.Artifact(
-                    name=f"model-{wandb.run.id} epoch-{epoch} val_loss-{best_val_loss:.4f}",
+                    name=f"model-{wandb.run.id}",
                     type="model",
-                    description=f"Чекпоинт модели на эпохе {epoch} с валидационным лоссом {best_val_loss:.4f}",
+                    description=f"Чекпоинт модели на эпохе с валидационным лоссом {best_val_loss:.4f}",
                     metadata={"epoch": epoch, "val_loss": best_val_loss}
                 )
                 artifact.add_file(checkpoint_path)
