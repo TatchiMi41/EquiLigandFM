@@ -97,6 +97,7 @@ def main(cfg: DictConfig):
     start_epoch = 1
     best_val_loss = float('inf')
     resume_epoch = 0
+    checkpoint = None  # <--- ДОБАВЛЕНО: инициализируем переменную заранее
 
     if os.path.exists(checkpoint_path):
         print(f"🔄 Найден чекпоинт! Читаем файл: {checkpoint_path}")
@@ -122,10 +123,11 @@ def main(cfg: DictConfig):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, 
         T_max=cfg.training.epochs, 
-        last_epoch=resume_epoch if resume_epoch > 0 else -1
+        last_epoch=resume_epoch if resume_epoch > 0 else -1,
+        eta_min=1e-6
     )
 
-    if isinstance(checkpoint, dict) and 'scheduler_state_dict' in checkpoint and checkpoint['scheduler_state_dict'] is not None:
+    if checkpoint is not None and isinstance(checkpoint, dict) and 'scheduler_state_dict' in checkpoint and checkpoint['scheduler_state_dict'] is not None:
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
 
     current_lr = optimizer.param_groups[0]['lr']
@@ -243,6 +245,16 @@ def main(cfg: DictConfig):
                 }
                 torch.save(checkpoint_dict, checkpoint_path)
                 print(f"💾 Улучшение на валидации! Полный чекпоинт сохранен (Val Loss: {best_val_loss:.4f})")
+
+                artifact = wandb.Artifact(
+                    name=f"model-{wandb.run.id} epoch-{epoch} val_loss-{best_val_loss:.4f}",
+                    type="model",
+                    description=f"Чекпоинт модели на эпохе {epoch} с валидационным лоссом {best_val_loss:.4f}",
+                    metadata={"epoch": epoch, "val_loss": best_val_loss}
+                )
+                artifact.add_file(checkpoint_path)
+                wandb.log_artifact(artifact, aliases=["latest", f"epoch_{epoch}"])
+                print(f"☁️ Модель успешно загружена в облако W&B (версия для эпохи {epoch})")
         else:
             wandb.log({
                 "epoch": epoch, 

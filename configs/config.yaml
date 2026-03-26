@@ -12,7 +12,7 @@ data:
 model:
   checkpoint_path: "checkpoints/best_model.pt"
   device: "cuda"
-  num_inference_steps: 20
+  num_inference_steps: 50
   hidden_dim: 128 # Уеличиваем размер скрытого слоя для лучшего представления данных
   num_layers: 6 # Увеличиваем количество слоев для более глубокого обучения
   graph_radius: 12.0
