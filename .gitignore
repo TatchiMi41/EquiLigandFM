@@ -6,4 +6,3 @@ crossdocked/
 wandb/
 outputs/
 entrypoint.sh
-checkpoints/

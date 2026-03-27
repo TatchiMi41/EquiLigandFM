@@ -8,7 +8,6 @@ class EulerSolver:
     def __init__(self, model: nn.Module, num_steps: int = 50):
         self.model = model
         self.num_steps = num_steps
-        self.dt = 1.0 / num_steps
 
         self.empirical_n_dist = [0.001, 0.002, 0.005, 0.010, 0.018, 0.025, 0.035, 0.048, 0.060, 0.070,
                                  0.078, 0.082, 0.080, 0.075, 0.068, 0.058, 0.048, 0.040, 0.032, 0.025,
@@ -23,12 +22,14 @@ class EulerSolver:
     def compute_steric_potential(self, x_lig: torch.Tensor, x_prot: torch.Tensor):
         diff_lp = x_lig.unsqueeze(1) - x_prot.unsqueeze(0)
         dists_lp = torch.sqrt(torch.sum(diff_lp ** 2, dim=-1) + 1e-8)
-        cutoff_lp = 2.0
+        
+        cutoff_lp = 2.4 
         rep_lp = torch.where(dists_lp < cutoff_lp, (cutoff_lp - dists_lp) ** 2, torch.zeros_like(dists_lp)).sum()
 
         diff_ll = x_lig.unsqueeze(1) - x_lig.unsqueeze(0)
         dists_ll = torch.sqrt(torch.sum(diff_ll ** 2, dim=-1) + 1e-8)
-        cutoff_ll = 0.8
+        
+        cutoff_ll = 1.4
 
         eye_mask = torch.eye(x_lig.size(0), dtype=torch.bool, device=dists_ll.device)
         dists_ll_safe = dists_ll + eye_mask.float() * 1e4
@@ -38,9 +39,13 @@ class EulerSolver:
     
     def generate(self, protein_pos: torch.Tensor, protein_types: torch.Tensor, 
                  num_ligand_atoms: int = None, guidance_scale: float = 1.0, 
-                 fixed_noise_pos: torch.Tensor = None, fixed_noise_cat: torch.Tensor = None):
+                 fixed_noise_pos: torch.Tensor = None, fixed_noise_cat: torch.Tensor = None,
+                 temperature: float = 1.0, ode_steps: int = None):
         device = protein_pos.device
         self.model.eval()
+
+        steps = ode_steps if ode_steps is not None else self.num_steps
+        dt = 1.0 / steps
 
         if num_ligand_atoms is None:
             if fixed_noise_pos is not None:
@@ -53,14 +58,14 @@ class EulerSolver:
         if fixed_noise_pos is not None:
             x_t = fixed_noise_pos.clone()
         else:
-            x_t = torch.randn((num_ligand_atoms, 3), device=device)
+            x_t = torch.randn((num_ligand_atoms, 3), device=device) * temperature
             x_t = x_t - x_t.mean(dim=0, keepdim=True)
 
         if fixed_noise_cat is not None:
             x0_type_start = fixed_noise_cat.clone()
             h_t = x0_type_start.clone()
         else:
-            x0_cat_logits = torch.randn((num_ligand_atoms, num_ligand_classes), device=device)
+            x0_cat_logits = torch.randn((num_ligand_atoms, num_ligand_classes), device=device) * temperature
             x0_type_start = F.softmax(x0_cat_logits, dim=-1)
             h_t = x0_type_start.clone()
 
@@ -78,8 +83,8 @@ class EulerSolver:
         final_x1_pred = None
         final_s_pred = None
 
-        for step in range(self.num_steps):
-            t_val = step / self.num_steps
+        for step in range(steps):
+            t_val = step / steps
             t_batch = torch.tensor([[t_val]], device=device)
 
             with torch.no_grad():
@@ -116,21 +121,20 @@ class EulerSolver:
 
                 time_scale = t_val ** 2
                 f_norm = torch.sqrt(torch.sum(physics_force ** 2, dim=-1, keepdim=True) + 1e-8)
-                physics_force_clipped = physics_force * torch.clamp(5.0 / f_norm, max=1.0)
-                alpha_t = guidance_scale * time_scale if t_val > 0.5 else 0.0
+                physics_force_clipped = physics_force * torch.clamp(10.0 / f_norm, max=1.0)
+                alpha_t = guidance_scale * time_scale if t_val > 0.2 else 0.0
             else:
                 alpha_t = 0.0
                 physics_force_clipped = 0.0
 
             guided_v = v_pred - alpha_t * physics_force_clipped
-            x_t = x_t + guided_v * self.dt
+            x_t = x_t + guided_v * dt
 
-            t_next = min(t_val + self.dt, 1.0)
+            t_next = min(t_val + dt, 1.0)
             x1_pred_types = torch.softmax(s_pred, dim=-1)
             h_t = t_next * x1_pred_types + (1.0 - t_next) * x0_type_start
 
         final_type_indices = torch.argmax(final_s_pred, dim=-1)
-        
         x1_clean = final_x1_pred
 
         return x1_clean, final_type_indices
