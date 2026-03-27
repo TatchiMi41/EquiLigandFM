@@ -21,7 +21,7 @@ try:
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
 except Exception as e:
-    print(f"⚠️ Не удалось поднять ulimit из Python: {e}")
+    print(f"Не удалось поднять ulimit из Python: {e}")
 
 import torch.multiprocessing
 torch.multiprocessing.set_sharing_strategy('file_system')
@@ -32,7 +32,7 @@ def main(cfg: DictConfig):
     wandb.init(project=cfg.training.project_name, config=config_dict, name="EquiLigandFM_Cluster")
     
     device = torch.device(cfg.model.device if torch.cuda.is_available() else "cpu")
-    print(f"🔥 Запуск обучения. Устройство: {device}")
+    print(f"Запуск обучения. Устройство: {device}")
 
     lmdb_path = to_absolute_path(cfg.data.lmdb_path)
     split_file = to_absolute_path(cfg.data.split_file)
@@ -55,7 +55,7 @@ def main(cfg: DictConfig):
         if len(val_keys) == 0:
             val_keys = split_data.get('val', []) if isinstance(split_data, dict) else []
     except Exception as e:
-        print(f"⚠️ Ошибка чтения файла сплита: {e}. Остановка.")
+        print(f"Ошибка чтения файла сплита: {e}. Остановка.")
         return
 
     train_dataset = CrossDockedLMDBDataset(
@@ -77,7 +77,7 @@ def main(cfg: DictConfig):
         num_workers=0, pin_memory=False
     )
 
-    print(f"📦 Train комплексов: {len(train_dataset)} | Val комплексов: {len(val_dataset)}")
+    print(f"Train комплексов: {len(train_dataset)} | Val комплексов: {len(val_dataset)}")
 
     model = EquivariantFlowNet(
         hidden_dim=cfg.model.hidden_dim, 
@@ -92,15 +92,14 @@ def main(cfg: DictConfig):
     matcher = OTFlowMatcher(sigma_min=1e-4).to(device)
     criterion = FlowMatchingLoss(cat_weight=cfg.training.lambda_type).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.training.learning_rate), weight_decay=1e-4)
-    # scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.training.epochs, eta_min=1e-6)
 
     start_epoch = 1
     best_val_loss = float('inf')
     resume_epoch = 0
-    checkpoint = None  # <--- ДОБАВЛЕНО: инициализируем переменную заранее
+    checkpoint = None
 
     if os.path.exists(checkpoint_path):
-        print(f"🔄 Найден чекпоинт! Читаем файл: {checkpoint_path}")
+        print(f"Найден чекпоинт! Читаем файл: {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path, map_location=device)
         
         if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
@@ -109,13 +108,13 @@ def main(cfg: DictConfig):
             start_epoch = checkpoint.get('epoch', 0) + 1
             best_val_loss = checkpoint.get('best_val_loss', float('inf'))
             resume_epoch = checkpoint.get('epoch', 0)
-            print(f"✅ Полное восстановление: старт с эпохи {start_epoch}, лучший лосс {best_val_loss:.4f}")
+            print(f"Полное восстановление: старт с эпохи {start_epoch}, лучший лосс {best_val_loss:.4f}")
         else:
             model.load_state_dict(checkpoint)
             resume_epoch = 20
             start_epoch = 21
             best_val_loss = 0.6299 
-            print("⚠️ Загружен старый формат (только веса). Оптимизатор и LR стартуют с нуля.")
+            print("Загружен старый формат (только веса). Оптимизатор и LR стартуют с нуля.")
 
     for param_group in optimizer.param_groups:
         param_group.setdefault('initial_lr', param_group['lr'])
@@ -131,7 +130,7 @@ def main(cfg: DictConfig):
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
 
     current_lr = optimizer.param_groups[0]['lr']
-    print(f"📉 Текущий Learning Rate: {current_lr:.2e}")
+    print(f"Текущий Learning Rate: {current_lr:.2e}")
 
     os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
     epochs = cfg.training.epochs
@@ -231,7 +230,7 @@ def main(cfg: DictConfig):
                 "val/epoch_cat": avg_val_cat
             })
             
-            print(f"✅ Эпоха {epoch} | Train L: {avg_train_loss:.4f} | Val L: {avg_val_loss:.4f} (Pos: {avg_val_pos:.4f}, Cat: {avg_val_cat:.4f})")
+            print(f"Эпоха {epoch} | Train L: {avg_train_loss:.4f} | Val L: {avg_val_loss:.4f} (Pos: {avg_val_pos:.4f}, Cat: {avg_val_cat:.4f})")
 
             if avg_val_loss < best_val_loss:
                 best_val_loss = avg_val_loss
@@ -244,7 +243,7 @@ def main(cfg: DictConfig):
                     'best_val_loss': best_val_loss
                 }
                 torch.save(checkpoint_dict, checkpoint_path)
-                print(f"💾 Улучшение на валидации! Полный чекпоинт сохранен (Val Loss: {best_val_loss:.4f})")
+                print(f"Улучшение на валидации! Полный чекпоинт сохранен (Val Loss: {best_val_loss:.4f})")
 
                 artifact = wandb.Artifact(
                     name=f"model-{wandb.run.id}",
@@ -254,7 +253,7 @@ def main(cfg: DictConfig):
                 )
                 artifact.add_file(checkpoint_path)
                 wandb.log_artifact(artifact, aliases=["latest", f"epoch_{epoch}"])
-                print(f"☁️ Модель успешно загружена в облако W&B (версия для эпохи {epoch})")
+                print(f"Модель успешно загружена в облако W&B (версия для эпохи {epoch})")
         else:
             wandb.log({
                 "epoch": epoch, 
@@ -263,10 +262,10 @@ def main(cfg: DictConfig):
                 "train/epoch_cat": avg_train_cat, 
                 "train/learning_rate": current_lr
             })
-            print(f"✅ Эпоха {epoch} | Train L: {avg_train_loss:.4f}")
+            print(f"Эпоха {epoch} | Train L: {avg_train_loss:.4f}")
 
     wandb.finish()
-    print("🎉 Обучение завершено!")
+    print("Обучение завершено!")
 
 if __name__ == "__main__":
     main()

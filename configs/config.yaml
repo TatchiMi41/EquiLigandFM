@@ -13,19 +13,19 @@ model:
   checkpoint_path: "checkpoints/best_model.pt"
   device: "cuda"
   num_inference_steps: 20
-  hidden_dim: 128 # Уеличиваем размер скрытого слоя для лучшего представления данных
-  num_layers: 6 # Увеличиваем количество слоев для более глубокого обучения
+  hidden_dim: 128
+  num_layers: 6
   graph_radius: 12.0
   max_neighbors: 1000
   num_rbf: 128
 
 training:
   project_name: "EquiLigandFM"
-  batch_size: 64 # Увеличиваем размер батча для более стабильного обучения
-  epochs: 300 # Увеличиваем количество эпох для достижения лучшей сходимости
-  learning_rate: 3e-4 # Уменьшаем скорость обучения для более стабильного обучения
+  batch_size: 64
+  epochs: 300
+  learning_rate: 3e-4
   lambda_type: 5.0
-  val_check_interval: 10 # Проверяем валидацию каждые 10 шагов
+  val_check_interval: 10
   
 inference:
   box_size: 20.0

@@ -11,8 +11,6 @@ st.set_page_config(page_title="EquiLigandFM", layout="wide", page_icon="🧬")
 st.title("EquiLigandFM: Generative SBDD")
 st.markdown("**Метод:** Equivariant Flow Matching | **Пайплайн:** Generate-and-Filter")
 
-# Инициализация состояния (Session State)
-# Решает проблему Streamlit: переменные не будут сброшены при взаимодействии с селектом или чекбоксами
 if "results" not in st.session_state:
     st.session_state.results = []
 if "pdb_content" not in st.session_state:
@@ -108,7 +106,6 @@ if uploaded_file and generate_btn:
             if response.status_code == 200:
                 response_data = response.json()
                 
-                # Кэшируем результаты в состояние, чтобы они выживали между ререндерами
                 st.session_state.results = response_data.get("results", [])
                 st.session_state.pdb_content = pdb_content
                 st.session_state.center_x = center_x
@@ -125,7 +122,6 @@ if uploaded_file and generate_btn:
         except Exception as e:
             st.error(f"Ошибка подключения к API: {str(e)}")
 
-# Отрисовка молекул из надежного закешированного session_state
 if st.session_state.results and st.session_state.pdb_content:
     results = st.session_state.results
     pdb_content = st.session_state.pdb_content

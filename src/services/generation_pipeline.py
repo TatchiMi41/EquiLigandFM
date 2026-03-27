@@ -92,7 +92,7 @@ class GenerationPipeline:
                     )
 
                     if mol is None:
-                        print(f"[{attempts}/{max_attempts}] ❌ Отбраковано: Сбой реконструкции RDKit (развалилась валентность).")
+                        print(f"[{attempts}/{max_attempts}] Отбраковано: Сбой реконструкции RDKit (развалилась валентность).")
                         continue
 
                     metrics = calculate_metrics(mol, vina_oracle=None)
@@ -100,19 +100,19 @@ class GenerationPipeline:
                     passed_fast_filters = True
                     if req.reject_sampling:
                         if metrics.get("QED", 0.0) < req.qed_threshold:
-                            print(f"[{attempts}/{max_attempts}] ❌ Отбраковано: QED ({metrics.get('QED', 0)}) < {req.qed_threshold}")
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: QED ({metrics.get('QED', 0)}) < {req.qed_threshold}")
                             passed_fast_filters = False
                         
                         elif metrics.get("SA", 10.0) > req.sa_threshold and metrics.get("SA", 10.0) != 0:
-                            print(f"[{attempts}/{max_attempts}] ❌ Отбраковано: SA ({metrics.get('SA', 10)}) > {req.sa_threshold}")
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: SA ({metrics.get('SA', 10)}) > {req.sa_threshold}")
                             passed_fast_filters = False
                         
                         elif metrics.get("Lipinski", 4) > req.lipinski_max:
-                            print(f"[{attempts}/{max_attempts}] ❌ Отбраковано: Нарушения Липински ({metrics.get('Lipinski', 4)}) > {req.lipinski_max}")
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: Нарушения Липински ({metrics.get('Lipinski', 4)}) > {req.lipinski_max}")
                             passed_fast_filters = False
                         
                         elif req.use_posebusters and not metrics.get("PoseBusters", True):
-                            print(f"[{attempts}/{max_attempts}] ❌ Отбраковано: Провалила проверку PoseBusters (плохая 3D-геометрия).")
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: Провалила проверку PoseBusters (плохая 3D-геометрия).")
                             passed_fast_filters = False
                     
                     if not passed_fast_filters:
@@ -129,19 +129,19 @@ class GenerationPipeline:
                         vina_score = metrics.get("Vina", "N/A")
                         if isinstance(vina_score, (float, int)):
                             if vina_score > req.vina_threshold:
-                                print(f"[{attempts}/{max_attempts}] ❌ Отбраковано: Vina Score ({vina_score}) хуже {req.vina_threshold}")
+                                print(f"[{attempts}/{max_attempts}] Отбраковано: Vina Score ({vina_score}) хуже {req.vina_threshold}")
                                 continue
                         else:
-                            print(f"[{attempts}/{max_attempts}] ❌ Отбраковано: Vina Score = N/A (Стерический Clash с белком).")
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: Vina Score = N/A (Стерический Clash с белком).")
                             continue
                     
                     try:
                         sdf_str = Chem.MolToMolBlock(mol)
                     except Exception as e:
-                        print(f"[{attempts}/{max_attempts}] ❌ Отбраковано: Ошибка записи SDF ({e})")
+                        print(f"[{attempts}/{max_attempts}] Отбраковано: Ошибка записи SDF ({e})")
                         continue
 
-                    print(f"[{attempts}/{max_attempts}] ✅ УСПЕХ! Пройдены все фильтры. Vina: {metrics.get('Vina')}, QED: {metrics.get('QED')}")
+                    print(f"[{attempts}/{max_attempts}] УСПЕХ! Пройдены все фильтры. Vina: {metrics.get('Vina')}, QED: {metrics.get('QED')}")
                     
                     results.append(GenerationResult(
                         sdf_content=sdf_str,
@@ -151,7 +151,7 @@ class GenerationPipeline:
                     break
 
                 except Exception as e:
-                    print(f"[{attempts}/{max_attempts}] ⚠️ Внутренняя ошибка генерации: {e}")
+                    print(f"[{attempts}/{max_attempts}] Внутренняя ошибка генерации: {e}")
                     continue
 
         return results
