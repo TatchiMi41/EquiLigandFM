@@ -64,7 +64,7 @@ with col_params2:
 with col_params3:
     with st.expander("Фильтрация"):
         reject_sampling = st.checkbox("Отбраковывать неудачные генерации", value=False, help="Если включено, молекулы с ошибками валидации будут отбраковываться и не отображаться.")
-        max_attempts = st.number_input("Макс. попыток генерации", min_value=1, max_value=1000, value=10, disabled=not reject_sampling, help="Макс. количество попыток генерации для каждой молекулы в случае отбраковки.")
+        max_attempts = st.number_input("Макс. попыток генерации", min_value=1, max_value=100000000, value=10, disabled=not reject_sampling, help="Макс. количество попыток генерации для каждой молекулы в случае отбраковки.")
 
         st.markdown("**Пороги фильтрации:**")
         use_posebusters = st.checkbox("PoseBusters (Проверка геометрии)", value=False)
