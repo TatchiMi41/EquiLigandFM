@@ -37,6 +37,18 @@ class EulerSolver:
 
         return rep_lp + rep_ll
     
+    def softcore_lennard_jones(x_lig: torch.Tensor, x_prot: torch.Tensor,
+                               sigma: float = 3.5, epsilon: float = 0.5, 
+                               alpha: float = 0.2, cutoff: float = 8.0):
+        diff_lp = x_lig.unsqueeze(1) - x_prot.unsqueeze(0)
+        dists_lp = torch.sqrt(torch.sum(diff_lp ** 2, dim=-1) + 1e-8)
+        r_sigma_6 = (dists_lp / sigma) ** 6
+        soft_term = 1.0 / (alpha + r_sigma_6)
+        lj_energy = 4.0 * epsilon * (soft_term ** 2 - soft_term)
+
+        mask = (dists < cutoff).float
+        return torch.sum(lj_energy * mask)
+    
     def generate(self, protein_pos: torch.Tensor, protein_types: torch.Tensor, 
                  num_ligand_atoms: int = None, guidance_scale: float = 1.0, 
                  fixed_noise_pos: torch.Tensor = None, fixed_noise_cat: torch.Tensor = None,
