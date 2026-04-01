@@ -42,7 +42,7 @@ with st.sidebar:
     else:
         num_atoms = st.slider("Точное количество тяжелых атомов", min_value=5, max_value=60, value=25)
 
-    batch_size = st.slider("Количество молекул для генерации (Батч)", min_value=1, max_value=20, value=1)
+    batch_size = st.slider("Количество молекул для генерации (Батч)", min_value=1, max_value=1000, value=1)
 
 st.markdown("### Настройка пайплайна генерации")
 

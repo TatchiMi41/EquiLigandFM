@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from torch_geometric.data import Data
+from torch.distributions.dirichlet import Dirichlet
 
 class EulerSolver:
     def __init__(self, model: nn.Module, num_steps: int = 50):
@@ -20,34 +21,21 @@ class EulerSolver:
         return np.random.choice(self.n_range, p=self.empirical_n_dist)
     
     def compute_steric_potential(self, x_lig: torch.Tensor, x_prot: torch.Tensor):
+        """Сглаженный потенциал Леннард-Джонса (только отталкивание от белка)"""
         diff_lp = x_lig.unsqueeze(1) - x_prot.unsqueeze(0)
         dists_lp = torch.sqrt(torch.sum(diff_lp ** 2, dim=-1) + 1e-8)
         
-        cutoff_lp = 2.4 
-        rep_lp = torch.where(dists_lp < cutoff_lp, (cutoff_lp - dists_lp) ** 2, torch.zeros_like(dists_lp)).sum()
-
-        diff_ll = x_lig.unsqueeze(1) - x_lig.unsqueeze(0)
-        dists_ll = torch.sqrt(torch.sum(diff_ll ** 2, dim=-1) + 1e-8)
+        sigma = 3.0
+        epsilon = 1.0
+        alpha = 0.1
+        cutoff = 8.0
         
-        cutoff_ll = 1.4
-
-        eye_mask = torch.eye(x_lig.size(0), dtype=torch.bool, device=dists_ll.device)
-        dists_ll_safe = dists_ll + eye_mask.float() * 1e4
-        rep_ll = torch.where(dists_ll_safe < cutoff_ll, (cutoff_ll - dists_ll_safe) ** 2, torch.zeros_like(dists_ll_safe)).sum()
-
-        return rep_lp + rep_ll
-    
-    def softcore_lennard_jones(x_lig: torch.Tensor, x_prot: torch.Tensor,
-                               sigma: float = 3.5, epsilon: float = 0.5, 
-                               alpha: float = 0.2, cutoff: float = 8.0):
-        diff_lp = x_lig.unsqueeze(1) - x_prot.unsqueeze(0)
-        dists_lp = torch.sqrt(torch.sum(diff_lp ** 2, dim=-1) + 1e-8)
-        r_sigma_6 = (dists_lp / sigma) ** 6
-        soft_term = 1.0 / (alpha + r_sigma_6)
-        lj_energy = 4.0 * epsilon * (soft_term ** 2 - soft_term)
-
-        mask = (dists < cutoff).float
-        return torch.sum(lj_energy * mask)
+        r_sigma_6_lp = (dists_lp / sigma) ** 6
+        soft_term_lp = 1.0 / (alpha + r_sigma_6_lp)
+        repulsion_lp = 4.0 * epsilon * (soft_term_lp ** 2)
+        
+        mask_lp = (dists_lp < cutoff).float()
+        return torch.sum(repulsion_lp * mask_lp)
     
     def generate(self, protein_pos: torch.Tensor, protein_types: torch.Tensor, 
                  num_ligand_atoms: int = None, guidance_scale: float = 1.0, 
@@ -67,19 +55,20 @@ class EulerSolver:
 
         num_ligand_classes = self.model.type_predictor[-1].out_features
 
+        # Инициализация шума координат вокруг ЦЕНТРА кармана, а не глобального нуля
+        pocket_center = protein_pos.mean(dim=0, keepdim=True)
         if fixed_noise_pos is not None:
             x_t = fixed_noise_pos.clone()
         else:
             x_t = torch.randn((num_ligand_atoms, 3), device=device) * temperature
-            x_t = x_t - x_t.mean(dim=0, keepdim=True)
+            x_t = x_t - x_t.mean(dim=0, keepdim=True) + pocket_center
 
+        # Инициализация шума Дирихле для категорий
         if fixed_noise_cat is not None:
-            x0_type_start = fixed_noise_cat.clone()
-            h_t = x0_type_start.clone()
+            h_t = fixed_noise_cat.clone()
         else:
-            x0_cat_logits = torch.randn((num_ligand_atoms, num_ligand_classes), device=device) * temperature
-            x0_type_start = F.softmax(x0_cat_logits, dim=-1)
-            h_t = x0_type_start.clone()
+            alpha_tensor = torch.full((num_ligand_classes,), 1.0, device=device)
+            h_t = Dirichlet(alpha_tensor).sample((num_ligand_atoms,))
 
         N_tot = num_ligand_atoms + protein_pos.size(0)
         is_ligand = torch.zeros(N_tot, dtype=torch.bool, device=device)
@@ -118,6 +107,8 @@ class EulerSolver:
             final_s_pred = s_pred.clone()
 
             safe_dt = max(1.0 - t_val, 1e-3)
+            
+            # --- 1. Векторное поле для координат ---
             v_pred = (x1_pred - x_t) / safe_dt
 
             if guidance_scale > 0.0:
@@ -127,7 +118,7 @@ class EulerSolver:
                     steric_energy = self.compute_steric_potential(x1_hat, protein_pos)
 
                     if steric_energy.item() > 0:
-                        physics_force = torch.autograd.grad(outputs=steric_energy, inputs=x_t_energy)[0]
+                        physics_force = torch.autograd.grad(outputs=steric_energy, inputs=x_t_energy)
                     else:
                         physics_force = torch.zeros_like(x_t)
 
@@ -142,9 +133,14 @@ class EulerSolver:
             guided_v = v_pred - alpha_t * physics_force_clipped
             x_t = x_t + guided_v * dt
 
-            t_next = min(t_val + dt, 1.0)
-            x1_pred_types = torch.softmax(s_pred, dim=-1)
-            h_t = t_next * x1_pred_types + (1.0 - t_next) * x0_type_start
+            # --- 2. Векторное поле для типов атомов (Симплекс Дирихле) ---
+            x1_pred_probs = torch.softmax(s_pred, dim=-1)
+            v_cat = (x1_pred_probs - h_t) / safe_dt
+            h_next = h_t + v_cat * dt
+            
+            # Проекция на симплекс
+            h_next = torch.clamp(h_next, min=1e-7)
+            h_t = h_next / h_next.sum(dim=-1, keepdim=True)
 
         final_type_indices = torch.argmax(final_s_pred, dim=-1)
         x1_clean = final_x1_pred

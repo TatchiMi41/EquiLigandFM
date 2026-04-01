@@ -1,0 +1,2368 @@
+# PROJECT STRUCTURE
+```
+.
+
+0 directories, 0 files
+```
+
+# FILE CONTENTS
+
+## FILE: ./src/services/generation_pipeline.py
+```
+import torch
+from rdkit import Chem
+from typing import List
+
+from configs.service_config import Settings
+from src.schemas.api import GenerationRequest, GenerationResult
+from src.utils.atomic_features import process_molecule, build_atom_mapping
+from src.utils.reconstruct import reconstruct_molecule
+from src.utils.metrics import calculate_metrics
+from src.inference.solver import EulerSolver
+from src.oracles.vina import VinaOracle
+
+class GenerationPipeline:
+    def __init__(
+            self,
+            solver: EulerSolver,
+            device: torch.device,
+            settings: Settings,
+            ligand_elements: List[int],
+            protein_elements: List[int]
+    ):
+        self.solver = solver
+        self.device = device
+        self.settings = settings
+        self.ligand_elements = ligand_elements
+        self.protein_elements = protein_elements
+        self.prot_atom_map, self.prot_unk_idx, _ = build_atom_mapping(self.protein_elements)
+    
+    def run(self, req: GenerationRequest, pdb_str: str) -> List[GenerationResult]:
+        protein_mol = Chem.MolFromPDBBlock(pdb_str, sanitize=False)
+        if protein_mol is None:
+            raise ValueError("Невалидный PDB файл мишени.")
+
+        protein_indices, protein_pos = process_molecule(protein_mol, self.prot_atom_map, self.prot_unk_idx)
+
+        if req.center_x is not None and req.center_y is not None and req.center_z is not None:
+            center = torch.tensor([[req.center_x, req.center_y, req.center_z]], dtype=torch.float32)
+        else:
+            max_auto = getattr(self.settings, "max_protein_atoms_auto_center", 50000)
+            if protein_pos.size(0) > max_auto:
+                raise ValueError(f"Автоцентрирование отключено для белков > {max_auto} атомов. Укажите координаты вручную.")
+            min_coords, _ = torch.min(protein_pos, dim=0)
+            max_coords, _ = torch.max(protein_pos, dim=0)
+            center = ((min_coords + max_coords) / 2.0).unsqueeze(0)
+
+        dists = torch.norm(protein_pos - center, dim=-1)
+        pocket_radius = getattr(self.settings, "pocket_radius_angstrom", 20.0)
+        pocket_mask = dists <= pocket_radius
+
+        if pocket_mask.sum() == 0:
+            raise ValueError("Не найдено атомов белка в пределах кармана.")
+        
+        pocket_pos = protein_pos[pocket_mask]
+        pocket_indices = protein_indices[pocket_mask]
+
+        pocket_pos_centered = (pocket_pos - center).to(self.device)
+        pocket_indices = pocket_indices.to(self.device)
+
+        center_coords = center.squeeze(0).tolist()
+        vina_oracle = VinaOracle(
+            receptor_pdb_str=pdb_str,
+            center=center_coords,
+            box_size=pocket_radius * 1.5
+        )
+
+        results: List[GenerationResult] = []
+        max_attempts = req.max_attempts if req.reject_sampling else 1
+
+        for batch_idx in range(req.batch_size):
+            print(f"\n--- ГЕНЕРАЦИЯ МОЛЕКУЛЫ {batch_idx + 1}/{req.batch_size} ---")
+            attempts = 0
+            while attempts < max_attempts:
+                attempts += 1
+                try:
+                    gen_pos, gen_types = self.solver.generate(
+                        protein_pos=pocket_pos_centered,
+                        protein_types=pocket_indices,
+                        num_ligand_atoms=req.num_ligand_atoms,
+                        guidance_scale=req.guidance_scale,
+                        temperature=req.temperature,
+                        ode_steps=req.ode_steps
+                    )
+
+                    gen_pos = gen_pos + center.to(self.device)
+
+                    mol = reconstruct_molecule(
+                        pos=gen_pos,
+                        atom_types_indices=gen_types,
+                        elements=self.ligand_elements,
+                        use_uff=req.use_uff,
+                        soft_valence=req.soft_valence
+                    )
+
+                    if mol is None:
+                        print(f"[{attempts}/{max_attempts}] Отбраковано: Сбой реконструкции RDKit (развалилась валентность).")
+                        continue
+
+                    metrics = calculate_metrics(mol, vina_oracle=None)
+
+                    passed_fast_filters = True
+                    if req.reject_sampling:
+                        if metrics.get("QED", 0.0) < req.qed_threshold:
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: QED ({metrics.get('QED', 0)}) < {req.qed_threshold}")
+                            passed_fast_filters = False
+                        
+                        elif metrics.get("SA", 10.0) > req.sa_threshold and metrics.get("SA", 10.0) != 0:
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: SA ({metrics.get('SA', 10)}) > {req.sa_threshold}")
+                            passed_fast_filters = False
+                        
+                        elif metrics.get("Lipinski", 4) > req.lipinski_max:
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: Нарушения Липински ({metrics.get('Lipinski', 4)}) > {req.lipinski_max}")
+                            passed_fast_filters = False
+                        
+                        elif req.use_posebusters and not metrics.get("PoseBusters", True):
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: Провалила проверку PoseBusters (плохая 3D-геометрия).")
+                            passed_fast_filters = False
+                    
+                    if not passed_fast_filters:
+                        continue
+
+                    if vina_oracle is not None:
+                        try:
+                            score = vina_oracle.score(mol)
+                            metrics["Vina"] = score if score is not None else "N/A"
+                        except Exception:
+                            metrics["Vina"] = "N/A"
+
+                    if req.reject_sampling:
+                        vina_score = metrics.get("Vina", "N/A")
+                        if isinstance(vina_score, (float, int)):
+                            if vina_score > req.vina_threshold:
+                                print(f"[{attempts}/{max_attempts}] Отбраковано: Vina Score ({vina_score}) хуже {req.vina_threshold}")
+                                continue
+                        else:
+                            print(f"[{attempts}/{max_attempts}] Отбраковано: Vina Score = N/A (Стерический Clash с белком).")
+                            continue
+                    
+                    try:
+                        sdf_str = Chem.MolToMolBlock(mol)
+                    except Exception as e:
+                        print(f"[{attempts}/{max_attempts}] Отбраковано: Ошибка записи SDF ({e})")
+                        continue
+
+                    print(f"[{attempts}/{max_attempts}] УСПЕХ! Пройдены все фильтры. Vina: {metrics.get('Vina')}, QED: {metrics.get('QED')}")
+                    
+                    results.append(GenerationResult(
+                        sdf_content=sdf_str,
+                        num_atoms=mol.GetNumAtoms(),
+                        metrics=metrics
+                    ))
+                    break
+
+                except Exception as e:
+                    print(f"[{attempts}/{max_attempts}] Внутренняя ошибка генерации: {e}")
+                    continue
+
+        return results```
+
+## FILE: ./src/training/loss.py
+```
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class FlowMatchingLoss(nn.Module):
+    def __init__(self, cat_weight=1.0, max_weight=100.0):
+        super().__init__()
+        self.cat_weight = cat_weight
+        self.max_weight = max_weight
+        self.ce_loss = nn.CrossEntropyLoss(reduction='mean')
+
+    def forward(self, pos_pred, pos_true, logits_pred, type_true_idx, t_atoms=None):
+        if t_atoms is not None:
+            mse_per_atom = F.mse_loss(pos_pred, pos_true, reduction='none').mean(dim=-1)
+            t = t_atoms.squeeze(-1)
+            safe_1_minus_t = torch.clamp(1.0 - t, min=1e-5)
+            weights = 1.0 / (safe_1_minus_t ** 2)
+            weights = torch.clamp(weights, max=self.max_weight)
+            loss_pos = (mse_per_atom * weights).mean()
+        else:
+            loss_pos = F.mse_loss(pos_pred, pos_true, reduction='mean')
+
+        loss_cat = self.ce_loss(logits_pred, type_true_idx)
+
+        loss_total = loss_pos + self.cat_weight * loss_cat
+
+        return loss_total, {
+            "loss_total": loss_total.item(),
+            "loss_pos": loss_pos.item(),
+            "loss_cat": loss_cat.item()
+        }```
+
+## FILE: ./src/training/flow.py
+```
+import torch
+import torch.nn as nn
+
+class OTFlowMatcher(nn.Module):
+    def __init__(self, sigma_min=1e-4):
+        super().__init__()
+        self.sigma_min = sigma_min
+
+    def sample_time(self, batch_size: int, device: torch.device):
+        t = torch.rand((batch_size, 1), device=device)
+        return t * (1.0 - 2 * self.sigma_min) + self.sigma_min
+  
+    def forward(self, pos_1, pos_0, x_1, x_0, batch_idx):
+        device = pos_1.device
+        num_graphs = int(batch_idx.max()) + 1
+
+        t_batch = self.sample_time(num_graphs, device)
+        t_atoms = t_batch[batch_idx]
+
+        # Прямая интерполяция координат
+        pos_t = t_atoms * pos_1 + (1.0 - t_atoms) * pos_0
+        
+        # Интерполяция вероятностей на симплексе
+        x_t_type = t_atoms * x_1 + (1.0 - t_atoms) * x_0
+        
+        # Нормализация для защиты от топологического шума при обучении
+        x_t_type = torch.clamp(x_t_type, min=1e-7, max=1.0)
+        x_t_type = x_t_type / x_t_type.sum(dim=-1, keepdim=True)
+        
+        return pos_t, x_t_type, t_batch```
+
+## FILE: ./src/training/train_cluster.py
+```
+import os
+import sys
+import resource
+import torch
+import torch.nn.functional as F
+from torch_geometric.loader import DataLoader
+from tqdm import tqdm
+import wandb
+import hydra
+from omegaconf import DictConfig, OmegaConf
+from hydra.utils import to_absolute_path
+
+from src.dataloaders.lmdb_dataset import CrossDockedLMDBDataset
+from src.model_core.flow_model import EquivariantFlowNet
+from src.dataloaders.transforms import OptimalTransportNoiseTransform
+from src.training.loss import FlowMatchingLoss
+from src.training.flow import OTFlowMatcher
+from src.utils.atomic_features import build_atom_mapping
+
+try:
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+except Exception as e:
+    print(f"Не удалось поднять ulimit из Python: {e}")
+
+import torch.multiprocessing
+torch.multiprocessing.set_sharing_strategy('file_system')
+
+@hydra.main(version_base="1.3", config_path="../../configs", config_name="config")
+def main(cfg: DictConfig):
+    config_dict = OmegaConf.to_container(cfg, resolve=True)
+    wandb.init(project=cfg.training.project_name, config=config_dict, name="EquiLigandFM_Cluster")
+    
+    device = torch.device(cfg.model.device if torch.cuda.is_available() else "cpu")
+    print(f"Запуск обучения. Устройство: {device}")
+
+    lmdb_path = to_absolute_path(cfg.data.lmdb_path)
+    split_file = to_absolute_path(cfg.data.split_file)
+    checkpoint_path = to_absolute_path(cfg.model.checkpoint_path)
+
+    ligand_elements = [int(x) for x in cfg.data.ligand_atoms]
+    prot_symbol_to_num = {"C": 6, "N": 7, "O": 8, "S": 16}
+    protein_elements = [prot_symbol_to_num.get(x, 6) for x in cfg.data.protein_atoms]
+
+    _, _, num_lig_cls = build_atom_mapping(ligand_elements)
+    _, _, num_prot_cls = build_atom_mapping(protein_elements)
+
+    ot_transform = OptimalTransportNoiseTransform(num_classes=num_lig_cls)
+
+    try:
+        split_data = torch.load(split_file)
+        train_keys = split_data['train'] if isinstance(split_data, dict) else split_data
+        
+        val_keys = split_data.get('test', []) if isinstance(split_data, dict) else []
+        if len(val_keys) == 0:
+            val_keys = split_data.get('val', []) if isinstance(split_data, dict) else []
+    except Exception as e:
+        print(f"Ошибка чтения файла сплита: {e}. Остановка.")
+        return
+
+    train_dataset = CrossDockedLMDBDataset(
+        db_path=lmdb_path, keys=train_keys, 
+        ligand_elements=ligand_elements, protein_elements=protein_elements, transform=ot_transform
+    )
+    val_dataset = CrossDockedLMDBDataset(
+        db_path=lmdb_path, keys=val_keys, 
+        ligand_elements=ligand_elements, protein_elements=protein_elements, transform=ot_transform
+    )
+    
+    train_loader = DataLoader(
+        train_dataset, batch_size=cfg.training.batch_size, shuffle=True, 
+        num_workers=8, pin_memory=False, prefetch_factor=2, persistent_workers=True
+    )
+    
+    val_loader = DataLoader(
+        val_dataset, batch_size=cfg.training.batch_size, shuffle=False, 
+        num_workers=0, pin_memory=False
+    )
+
+    print(f"Train комплексов: {len(train_dataset)} | Val комплексов: {len(val_dataset)}")
+
+    model = EquivariantFlowNet(
+        hidden_dim=cfg.model.hidden_dim, 
+        num_ligand_classes=num_lig_cls,
+        num_protein_classes=num_prot_cls, 
+        num_layers=cfg.model.num_layers, 
+        max_radius=cfg.model.graph_radius,
+        max_neighbors=cfg.model.max_neighbors,
+        num_rbf=cfg.model.num_rbf
+    ).to(device)
+
+    matcher = OTFlowMatcher(sigma_min=1e-4).to(device)
+    criterion = FlowMatchingLoss(cat_weight=cfg.training.lambda_type).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.training.learning_rate), weight_decay=1e-4)
+
+    start_epoch = 1
+    best_val_loss = float('inf')
+    resume_epoch = 0
+    checkpoint = None
+
+    if os.path.exists(checkpoint_path):
+        print(f"Найден чекпоинт! Читаем файл: {checkpoint_path}")
+        checkpoint = torch.load(checkpoint_path, map_location=device)
+        
+        if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+            model.load_state_dict(checkpoint['model_state_dict'])
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])            
+            start_epoch = checkpoint.get('epoch', 0) + 1
+            best_val_loss = checkpoint.get('best_val_loss', float('inf'))
+            resume_epoch = checkpoint.get('epoch', 0)
+            print(f"Полное восстановление: старт с эпохи {start_epoch}, лучший лосс {best_val_loss:.4f}")
+        else:
+            model.load_state_dict(checkpoint)
+            resume_epoch = 20
+            start_epoch = 21
+            best_val_loss = 0.6299 
+            print("Загружен старый формат (только веса). Оптимизатор и LR стартуют с нуля.")
+
+    for param_group in optimizer.param_groups:
+        param_group.setdefault('initial_lr', param_group['lr'])
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, 
+        T_max=cfg.training.epochs, 
+        last_epoch=resume_epoch if resume_epoch > 0 else -1,
+        eta_min=1e-6
+    )
+
+    if checkpoint is not None and isinstance(checkpoint, dict) and 'scheduler_state_dict' in checkpoint and checkpoint['scheduler_state_dict'] is not None:
+        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+
+    current_lr = optimizer.param_groups[0]['lr']
+    print(f"Текущий Learning Rate: {current_lr:.2e}")
+
+    os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+    epochs = cfg.training.epochs
+
+    for epoch in range(start_epoch, epochs + 1):
+        model.train()
+        epoch_loss, epoch_pos, epoch_cat = 0.0, 0.0, 0.0
+        
+        pbar = tqdm(train_loader, desc=f"Train Ep {epoch}/{epochs}")
+        for batch in pbar:
+            batch = batch.to(device)
+            optimizer.zero_grad()
+
+            is_lig = batch.is_ligand
+            pos_1 = batch.pos[is_lig]
+            pos_0 = batch.x0_pos[is_lig].clone()
+            x_1 = F.one_hot(batch.x[is_lig], num_classes=num_lig_cls).float()
+            x_0 = batch.x0_cat[is_lig].clone()
+            b_lig = batch.batch[is_lig]
+
+            pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
+
+            t_atoms_lig = t_batch[b_lig]
+
+            batch.x0_pos = batch.x0_pos.clone()
+            batch.x0_pos[is_lig] = pos_t
+            batch.x0_cat = batch.x0_cat.clone()
+            batch.x0_cat[is_lig] = x_t_type
+
+            x1_pred, type_logits = model(batch, t_batch)
+
+            loss_total, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig], t_atoms_lig)
+            loss_total.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            epoch_loss += float(metrics['loss_total'])
+            epoch_pos += float(metrics['loss_pos'])
+            epoch_cat += float(metrics['loss_cat'])
+            pbar.set_postfix({"L": f"{metrics['loss_total']:.3f}"})
+
+        scheduler.step()
+        current_lr = scheduler.get_last_lr()[0]
+        avg_train_loss = epoch_loss / len(train_loader)
+        avg_train_pos = epoch_pos / len(train_loader)
+        avg_train_cat = epoch_cat / len(train_loader)
+
+        if len(val_loader) > 0:
+            model.eval()
+            val_loss, val_pos, val_cat = 0.0, 0.0, 0.0
+            
+            num_val_passes = 10 
+            
+            with torch.no_grad():
+                pbar_val = tqdm(range(num_val_passes), desc=f"Val Ep {epoch}/{epochs} (MC: 10)", leave=False)
+                for _ in pbar_val:
+                    for batch in val_loader:
+                        batch = batch.to(device)
+                        is_lig = batch.is_ligand
+                        
+                        pos_1 = batch.pos[is_lig]
+                        pos_0 = batch.x0_pos[is_lig].clone()
+                        x_1 = F.one_hot(batch.x[is_lig], num_classes=num_lig_cls).float()
+                        x_0 = batch.x0_cat[is_lig].clone()
+                        b_lig = batch.batch[is_lig]
+
+                        pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
+
+                        t_atoms_lig = t_batch[b_lig]
+
+                        batch.x0_pos = batch.x0_pos.clone()
+                        batch.x0_pos[is_lig] = pos_t
+                        batch.x0_cat = batch.x0_cat.clone()
+                        batch.x0_cat[is_lig] = x_t_type
+
+                        x1_pred, type_logits = model(batch, t_batch)
+                        _, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig], t_atoms_lig)
+
+                        val_loss += metrics['loss_total']
+                        val_pos += metrics['loss_pos']
+                        val_cat += metrics['loss_cat']
+
+            total_val_batches = len(val_loader) * num_val_passes
+            
+            avg_val_loss = val_loss / total_val_batches
+            avg_val_pos = val_pos / total_val_batches
+            avg_val_cat = val_cat / total_val_batches
+            
+            wandb.log({
+                "epoch": epoch, 
+                "train/epoch_loss": avg_train_loss, 
+                "train/epoch_pos": avg_train_pos, 
+                "train/epoch_cat": avg_train_cat, 
+                "train/learning_rate": current_lr,
+                "val/epoch_loss": avg_val_loss, 
+                "val/epoch_pos": avg_val_pos, 
+                "val/epoch_cat": avg_val_cat
+            })
+            
+            print(f"Эпоха {epoch} | Train L: {avg_train_loss:.4f} | Val L: {avg_val_loss:.4f} (Pos: {avg_val_pos:.4f}, Cat: {avg_val_cat:.4f})")
+
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                
+                checkpoint_dict = {
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict() if scheduler is not None else None,
+                    'best_val_loss': best_val_loss
+                }
+                torch.save(checkpoint_dict, checkpoint_path)
+                print(f"Улучшение на валидации! Полный чекпоинт сохранен (Val Loss: {best_val_loss:.4f})")
+
+                artifact = wandb.Artifact(
+                    name=f"model-{wandb.run.id}",
+                    type="model",
+                    description=f"Чекпоинт модели на эпохе с валидационным лоссом {best_val_loss:.4f}",
+                    metadata={"epoch": epoch, "val_loss": best_val_loss}
+                )
+                artifact.add_file(checkpoint_path)
+                wandb.log_artifact(artifact, aliases=["latest", f"epoch_{epoch}"])
+                print(f"Модель успешно загружена в облако W&B (версия для эпохи {epoch})")
+        else:
+            wandb.log({
+                "epoch": epoch, 
+                "train/epoch_loss": avg_train_loss,
+                "train/epoch_pos": avg_train_pos, 
+                "train/epoch_cat": avg_train_cat, 
+                "train/learning_rate": current_lr
+            })
+            print(f"Эпоха {epoch} | Train L: {avg_train_loss:.4f}")
+
+    wandb.finish()
+    print("Обучение завершено!")
+
+if __name__ == "__main__":
+    main()```
+
+## FILE: ./src/dataloaders/transforms.py
+```
+import torch
+import torch.nn.functional as F
+from torch_geometric.data import Data
+from scipy.optimize import linear_sum_assignment
+from torch.distributions.dirichlet import Dirichlet
+
+class OptimalTransportNoiseTransform:
+    def __init__(self, num_classes: int, alpha: float = 1.0):
+        self.num_classes = num_classes
+        self.alpha = alpha
+
+    def __call__(self, data: Data) -> Data:
+        is_ligand = data.is_ligand
+        pos_ligand = data.pos[is_ligand]
+        x_ligand = data.x[is_ligand]
+        device = pos_ligand.device
+
+        # 1. Непрерывный шум (3D координаты)
+        x0_pos = torch.randn_like(pos_ligand)
+        x0_pos = x0_pos - x0_pos.mean(dim=0, keepdim=True)
+
+        # 2. Дискретный шум (Симплекс Дирихле вместо гауссовского)
+        alpha_tensor = torch.full((self.num_classes,), self.alpha, device=device)
+        dirichlet_dist = Dirichlet(alpha_tensor)
+        x0_cat_probs = dirichlet_dist.sample((pos_ligand.size(0),))
+
+        # Целевые типы атомов (One-hot)
+        x_ligand_onehot = F.one_hot(x_ligand, num_classes=self.num_classes).float()
+
+        # Оптимальный транспорт
+        dist_pos = torch.cdist(x0_pos, pos_ligand).pow(2)
+        dist_cat = torch.cdist(x0_cat_probs, x_ligand_onehot).pow(2)
+        dist_matrix = (dist_pos + self.alpha * dist_cat).numpy()
+
+        row_ind, col_ind = linear_sum_assignment(dist_matrix)
+
+        x0_pos_matched = torch.empty_like(x0_pos)
+        x0_pos_matched[col_ind] = x0_pos[row_ind]
+
+        x0_cat_matched = torch.empty_like(x0_cat_probs)
+        x0_cat_matched[col_ind] = x0_cat_probs[row_ind]
+
+        # Сохранение в Data
+        pos_total = data.pos.clone()
+        pos_total[is_ligand] = x0_pos_matched
+        data.x0_pos = pos_total
+
+        cat_total = torch.zeros((data.x.size(0), self.num_classes), dtype=torch.float32, device=device)
+        cat_total[is_ligand] = x0_cat_matched
+        data.x0_cat = cat_total
+
+        return data```
+
+## FILE: ./src/dataloaders/lmdb_dataset.py
+```
+import torch
+from torch_geometric.data import Dataset, Data
+import lmdb
+import pickle
+from src.utils.atomic_features import center_complex, build_atom_mapping
+
+class CrossDockedLMDBDataset(Dataset):
+    def __init__(self, db_path: str, keys: list, ligand_elements: list = None, protein_elements: list = None, transform=None):
+        super().__init__(root=None, transform=transform)
+        self.db_path = db_path
+
+        self.ligand_elements = ligand_elements if ligand_elements is not None else [6, 7, 8, 9, 15, 16, 17, 35, 53]
+        self.protein_elements = protein_elements if protein_elements is not None else [6, 7, 8, 16]
+
+        lig_dict, self.lig_unk, self.num_lig_classes = build_atom_mapping(self.ligand_elements)
+        prot_dict, self.prot_unk, self.num_prot_classes = build_atom_mapping(self.protein_elements)
+
+        self.lig_lut = torch.full((119,), self.lig_unk, dtype=torch.long)
+        for atom_num, idx in lig_dict.items():
+            self.lig_lut[int(atom_num)] = idx
+        
+        self.prot_lut = torch.full((119,), self.prot_unk, dtype=torch.long)
+        for atom_num, idx in prot_dict.items():
+            self.prot_lut[int(atom_num)] = idx
+
+        env = lmdb.open(db_path, readonly=True, create=False, lock=False)
+        with env.begin(write=False) as txn:
+            cursor = txn.cursor()
+            valid_lmdb_keys = set(cursor.iternext(keys=True, values=False))
+        env.close()
+
+        self.keys = [k for k in keys if str(k).encode("ascii") in valid_lmdb_keys]
+        
+        missing = len(keys) - len(self.keys)
+        print(f"Dataset: Запрошено {len(keys)} ключей. Найдено в LMDB: {len(self.keys)}. Пропущено битых: {missing}")
+
+        self.env = None
+        self.txn = None
+
+    def _init_db(self):
+        self.env = lmdb.open(
+            self.db_path,
+            readonly=True,
+            create=False,
+            lock=False,
+            readahead=False,
+            meminit=False,
+        )
+        self.txn = self.env.begin(write=False)
+
+    def len(self):
+        return len(self.keys)
+    
+    def get(self, idx):
+        if self.env is None:
+            self._init_db()
+        
+        key_int = self.keys[idx]
+        key_bytes = str(key_int).encode("ascii")
+        data_bytes = self.txn.get(key_bytes)
+
+        if data_bytes is None:
+            raise KeyError(f"Ключ {key_bytes} не найден в базе данных LMDB.")
+        
+        raw_data = pickle.loads(data_bytes)        
+        
+        pos_ligand = raw_data["ligand_pos"].to(torch.float32)
+        raw_x_ligand = raw_data["ligand_element"].to(torch.long)
+        raw_x_ligand = torch.clamp(raw_x_ligand, max=118)
+        x_ligand = self.lig_lut[raw_x_ligand]
+
+        pos_protein = raw_data["protein_pos"].to(torch.float32)
+        raw_x_protein = raw_data["protein_element"].to(torch.long)
+
+        raw_x_protein = torch.clamp(raw_x_protein, max=118)
+        x_protein = self.prot_lut[raw_x_protein]
+
+        centered_lig, centered_prot = center_complex(pos_ligand, pos_protein)
+
+        pos_total = torch.cat([centered_lig, centered_prot], dim=0)
+        x_total = torch.cat([x_ligand, x_protein], dim=0)
+
+        is_ligand = torch.zeros(pos_total.size(0), dtype=torch.bool)
+        is_ligand[:centered_lig.size(0)] = True 
+
+        data = Data(
+            pos=pos_total,
+            x=x_total,
+            is_ligand=is_ligand,
+        )
+
+        return data```
+
+## FILE: ./src/schemas/api.py
+```
+from pydantic import BaseModel, Field
+from typing import Optional, List, Dict, Any
+from fastapi import Form
+
+class GenerationRequest(BaseModel):
+    center_x: Optional[float] = None
+    center_y: Optional[float] = None
+    center_z: Optional[float] = None
+    num_ligand_atoms: Optional[int] = None
+
+    batch_size: int = Field(default=1, ge=1, le=1000)
+    ode_steps: int = Field(default=50, ge=10, le=150)
+    guidance_scale: float = Field(default=1.0, ge=0.0)
+    temperature: float = Field(default=1.0, gt=0.0)
+
+    use_uff: bool = Field(default=True)
+    soft_valence: bool = Field(default=False)
+
+    reject_sampling: bool = Field(default=False)
+    max_attempts: int = Field(default=10, ge=1)
+
+    use_posebusters: bool = Field(default=False)
+    vina_threshold: float = Field(default=-7.0, le=0.0)
+    qed_threshold: float = Field(default=0.4)
+    sa_threshold: float = Field(default=4.0)
+    lipinski_max: int = Field(default=1, ge=0)
+
+
+class GenerationResult(BaseModel):
+    sdf_content: str
+    num_atoms: int
+    metrics: Dict[str, Any]
+
+
+class GenerationResponse(BaseModel):
+    results: List[GenerationResult]
+    message: str
+
+
+def get_generation_request(
+        center_x: Optional[float] = Form(None),
+        center_y: Optional[float] = Form(None),
+        center_z: Optional[float] = Form(None),
+        num_ligand_atoms: Optional[int] = Form(None),
+        batch_size: int = Form(1),
+        ode_steps: int = Form(50),
+        guidance_scale: float = Form(1.0),
+        temperature: float = Form(1.0),
+        use_uff: bool = Form(True),
+        soft_valence: bool = Form(False),
+        reject_sampling: bool = Form(False),
+        max_attempts: int = Form(10),
+        use_posebusters: bool = Form(False),
+        vina_threshold: float = Form(-7.0),
+        qed_threshold: float = Form(0.4),
+        sa_threshold: float = Form(4.0),
+        lipinski_max: int = Form(1),
+) -> GenerationRequest:
+    return GenerationRequest(
+        center_x=center_x,
+        center_y=center_y,
+        center_z=center_z,
+        num_ligand_atoms=num_ligand_atoms,
+        batch_size=batch_size,
+        ode_steps=ode_steps,
+        guidance_scale=guidance_scale,
+        temperature=temperature,
+        use_uff=use_uff,
+        soft_valence=soft_valence,
+        reject_sampling=reject_sampling,
+        max_attempts=max_attempts,
+        use_posebusters=use_posebusters,
+        vina_threshold=vina_threshold,
+        qed_threshold=qed_threshold,
+        sa_threshold=sa_threshold,
+        lipinski_max=lipinski_max
+    )```
+
+## FILE: ./src/oracles/vina.py
+```
+import os
+import tempfile
+import warnings
+from typing import Optional, List
+from rdkit import Chem
+
+try:
+    from vina import Vina
+    from meeko import MoleculePreparation
+    try:
+        from meeko import PDBQTWriterLegacy
+    except ImportError:
+        PDBQTWriterLegacy = None
+    HAS_VINA = True
+except ImportError:
+    HAS_VINA = False
+
+class VinaOracle:
+    def __init__(self, receptor_pdb_str: str, center: List[float], box_size: float = 20.0):
+        self.receptor_pdb_str = receptor_pdb_str
+        self.center = center
+        self.box_size = box_size
+
+    def _prepare_receptor_pdbqt(self, pdb_str: str) -> str:
+        lines = []
+        for line in pdb_str.splitlines():
+            if line.startswith("ATOM") or line.startswith("HETATM"):
+                element = line[76:78].strip()
+                if not element:
+                    element = line[12:16].strip()[0]
+                line_70 = line.ljust(70)[:70]
+                lines.append(f"{line_70}  0.00  {element.ljust(2)}")
+            elif line.startswith("TER") or line.startswith("END"):
+                lines.append(line)
+        return "\n".join(lines)
+    
+    def score(self, mol: Chem.Mol) -> Optional[float]:
+        if not HAS_VINA or mol is None or mol.GetNumAtoms() == 0:
+            return None
+        
+        try:
+            mol_copy = Chem.Mol(mol)
+            
+            try:
+                mol_h = Chem.AddHs(mol_copy, addCoords=True)
+                Chem.SanitizeMol(mol_h)
+            except Exception:
+                mol_h = mol_copy
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                prep = MoleculePreparation()
+                try:
+                    if PDBQTWriterLegacy is not None:
+                        setups = prep.prepare(mol_h)
+                        if not setups:
+                            return None
+                        res = PDBQTWriterLegacy.write_string(setups[0])
+                        ligand_pdbqt = res[0] if isinstance(res, tuple) else res
+                    else:
+                        prep.prepare(mol_h)
+                        ligand_pdbqt = prep.write_pdbqt_string()
+                except Exception:
+                    return None
+
+            if not ligand_pdbqt or not isinstance(ligand_pdbqt, str) or not ligand_pdbqt.strip():
+                return None
+            if "ATOM" not in ligand_pdbqt and "HETATM" not in ligand_pdbqt:
+                return None
+
+            receptor_pdbqt = self._prepare_receptor_pdbqt(self.receptor_pdb_str)
+            if not receptor_pdbqt or not receptor_pdbqt.strip():
+                return None
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                lig_path = os.path.join(tmpdir, "ligand.pdbqt")
+                rec_path = os.path.join(tmpdir, "receptor.pdbqt")
+
+                with open(lig_path, "w") as f:
+                    f.write(ligand_pdbqt)
+                with open(rec_path, "w") as f:
+                    f.write(receptor_pdbqt)
+
+                try:
+                    v = Vina(sf_name="vina")
+                    v.set_receptor(rec_path)
+                    v.set_ligand_from_file(lig_path)
+                    v.compute_vina_maps(center=self.center, box_size=[self.box_size, self.box_size, self.box_size])
+
+                    v.optimize()
+                    
+                    energy = v.score()
+                    return round(float(energy[0]), 3)
+                except Exception:
+                    return None
+        
+        except Exception:
+            return None```
+
+## FILE: ./src/model_core/layers.py
+```
+import torch
+import torch.nn as nn
+import math
+from torch_geometric.utils import scatter, softmax
+
+def cosine_cutoff(dist: torch.Tensor, cutoff: float = 12.0):
+    """
+    Гладкая функция отсечения, гарантирующая нулевое влияние атомов за пределами радиуса.
+    """
+    return torch.where(
+        dist < cutoff,
+        0.5 * (1.0 + torch.cos(math.pi * dist / cutoff)),
+        torch.zeros_like(dist)
+    )
+
+class GaussianSmearing(nn.Module):
+    def __init__(self, start: float = 0.0, stop: float = 12.0, num_gaussians: int = 32):
+        super().__init__()
+        offset = torch.linspace(start, stop, num_gaussians)
+        self.coeff = -0.5 / (offset[1] - offset).item() ** 2
+        self.register_buffer("offset", offset)
+
+    def forward(self, dist: torch.Tensor):
+        dist = dist.view(-1, 1) - self.offset.view(1, -1)
+        return torch.exp(self.coeff * dist ** 2)
+
+class EquivariantCrossAttention(nn.Module):
+    """
+    Модуль эквивариантного перекрестного внимания для гетерогенных взаимодействий (Белок -> Лиганд).
+    """
+    def __init__(self, hidden_dim: int, num_rbf: int = 32, num_heads: int = 4):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads
+        self.head_dim = hidden_dim // num_heads
+        assert hidden_dim % num_heads == 0, "hidden_dim должен делиться нацело на num_heads"
+
+        # Линейные проекции Q (запрос от лиганда), K, V (ключ и значение от белка)
+        self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+
+        # Обработка радиальных признаков для добавления геометрического смещения (bias)
+        self.edge_mlp = nn.Sequential(
+            nn.Linear(num_rbf, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+        self.attn_bias_proj = nn.Linear(hidden_dim, num_heads, bias=False)
+        self.out_proj = nn.Linear(hidden_dim, hidden_dim)
+        
+        # Эквивариантный сдвиг координат
+        self.coord_mlp = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1, bias=False)
+        )
+        
+        # Инициализация нулями для стабильного старта ODE
+        nn.init.zeros_(self.coord_mlp[-1].weight)
+
+    def forward(self, h_lig, pos_lig, h_prot, pos_prot, edge_index_pl, rbf_feat_pl, env_pl):
+        idx_lig, idx_prot = edge_index_pl
+        num_edges = idx_lig.size(0)
+        
+        # Защита от пустых графов (если лиганд оказался слишком далеко)
+        if num_edges == 0:
+            return torch.zeros_like(h_lig), torch.zeros_like(pos_lig)
+
+        q = self.q_proj(h_lig).view(-1, self.num_heads, self.head_dim) 
+        k = self.k_proj(h_prot).view(-1, self.num_heads, self.head_dim)
+        v = self.v_proj(h_prot).view(-1, self.num_heads, self.head_dim)
+
+        q_i = q[idx_lig]
+        k_j = k[idx_prot]
+        v_j = v[idx_prot]
+
+        edge_feat = self.edge_mlp(rbf_feat_pl)
+        attn_bias = self.attn_bias_proj(edge_feat)
+
+        # Вычисление внимания с геометрическим смещением
+        alpha = (q_i * k_j).sum(dim=-1) / math.sqrt(self.head_dim)
+        alpha = alpha + attn_bias
+
+        # Нормализация Softmax
+        alpha = softmax(alpha, idx_lig, dim=0, num_nodes=h_lig.size(0))
+        
+        # Обновление скрытых признаков (с учетом косинусного сглаживания)
+        out_v = (alpha.unsqueeze(-1) * v_j).view(num_edges, self.hidden_dim)
+        out_v = out_v * env_pl 
+        
+        m_i_pl = torch.zeros_like(h_lig)
+        m_i_pl.scatter_add_(0, idx_lig.unsqueeze(-1).expand_as(out_v), out_v)
+        m_i_pl = self.out_proj(m_i_pl)
+
+        # Эквивариантный расчет сдвига координат
+        diff_vec = pos_lig[idx_lig] - pos_prot[idx_prot]
+        mean_alpha = alpha.mean(dim=-1, keepdim=True)
+        
+        # Сдвиг масштабируется вниманием и сглаживанием
+        coord_weights = self.coord_mlp(edge_feat) * mean_alpha * env_pl 
+        
+        pos_shift_ij = diff_vec * coord_weights
+        pos_shift_i_pl = torch.zeros_like(pos_lig)
+        pos_shift_i_pl.scatter_add_(0, idx_lig.unsqueeze(-1).expand_as(pos_shift_ij), pos_shift_ij)
+
+        return m_i_pl, pos_shift_i_pl
+
+class BipartiteEGNNConv(nn.Module):
+    def __init__(self, hidden_dim, num_gaussians=32, cutoff=12.0):
+        super().__init__()
+        self.cutoff = cutoff
+        self.rbf = GaussianSmearing(0.0, cutoff, num_gaussians=num_gaussians)
+        
+        # 1. Внутримолекулярная сеть (Лиганд-Лиганд) — классический EGNN
+        self.msg_mlp_ll = nn.Sequential(
+            nn.Linear(hidden_dim * 2 + num_gaussians, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU()
+        )
+        self.coord_mlp_ll = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1)
+        )
+        
+        # 2. Межмолекулярная сеть (Белок-Лиганд) — Трансформер (Cross-Attention)
+        self.cross_attention_pl = EquivariantCrossAttention(
+            hidden_dim=hidden_dim, 
+            num_rbf=num_gaussians, 
+            num_heads=4
+        )
+
+        # 3. Финальная агрегация состояний узла
+        self.node_mlp = nn.Sequential(
+            nn.Linear(hidden_dim * 3, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+
+        nn.init.zeros_(self.coord_mlp_ll[-1].weight)
+        nn.init.zeros_(self.coord_mlp_ll[-1].bias)
+
+    def forward(self, h_lig, pos_lig, h_prot, pos_prot, edge_index_ll, edge_index_pl):
+        # ==========================================
+        # БЛОК 1: Лиганд-Лиганд (Создание молекулярного каркаса)
+        # ==========================================
+        row_ll, col_ll = edge_index_ll
+        dist_vec_ll = pos_lig[row_ll] - pos_lig[col_ll]
+        dist_ll = torch.sqrt(torch.sum(dist_vec_ll ** 2, dim=-1) + 1e-6)
+
+        dir_ll = dist_vec_ll / (dist_ll.unsqueeze(-1))
+        rbf_feat_ll = self.rbf(dist_ll)
+
+        msg_input_ll = torch.cat([h_lig[row_ll], h_lig[col_ll], rbf_feat_ll], dim=-1)
+        m_ij_ll = self.msg_mlp_ll(msg_input_ll)
+
+        coord_weight_ll = self.coord_mlp_ll(m_ij_ll)
+        pos_shift_ij_ll = coord_weight_ll * dir_ll
+
+        pos_shift_i_ll = scatter(pos_shift_ij_ll, row_ll, dim=0, dim_size=pos_lig.size(0), reduce="mean")
+        m_i_ll = scatter(m_ij_ll, row_ll, dim=0, dim_size=h_lig.size(0), reduce="mean")
+
+        # ==========================================
+        # БЛОК 2: Белок-Лиганд (Поиск фармакофорных точек)
+        # ==========================================
+        idx_lig, idx_prot = edge_index_pl
+        dist_vec_pl = pos_lig[idx_lig] - pos_prot[idx_prot]
+        dist_pl = torch.sqrt(torch.sum(dist_vec_pl ** 2, dim=-1) + 1e-6)
+        
+        rbf_feat_pl = self.rbf(dist_pl)
+        env_pl = cosine_cutoff(dist_pl, self.cutoff).unsqueeze(-1)
+
+        # Вызов модуля Cross-Attention вместо старого усредняющего перцептрона
+        m_i_pl, pos_shift_i_pl = self.cross_attention_pl(
+            h_lig=h_lig, 
+            pos_lig=pos_lig, 
+            h_prot=h_prot, 
+            pos_prot=pos_prot, 
+            edge_index_pl=edge_index_pl, 
+            rbf_feat_pl=rbf_feat_pl,
+            env_pl=env_pl
+        )
+
+        # ==========================================
+        # БЛОК 3: Интеграция и обновление
+        # ==========================================
+        # Суперпозиция векторных полей (от каркаса лиганда и от влияния белка)
+        pos_lig_out = pos_lig + pos_shift_i_ll + pos_shift_i_pl
+
+        # Обновление скрытых химических признаков
+        h_update = self.node_mlp(torch.cat([h_lig, m_i_ll, m_i_pl], dim=-1))
+        h_lig_out = h_lig + h_update
+
+        return h_lig_out, pos_lig_out```
+
+## FILE: ./src/model_core/embeddings.py
+```
+import math
+import torch
+import torch.nn as nn
+
+class SinusoidalTimeEmbedding(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, t: torch.Tensor):
+        t = t.view(-1, 1)
+        t_scaled = t * 1000.0
+        half_dim = self.dim // 2
+        embeddings = math.log(10000) / (half_dim - 1)
+        embeddings = torch.exp(torch.arange(half_dim, device=t.device) * -embeddings)
+        embeddings = t_scaled * embeddings[None, :]
+
+        return torch.cat((embeddings.sin(), embeddings.cos()), dim=-1)```
+
+## FILE: ./src/model_core/flow_model.py
+```
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch_cluster import radius, radius_graph
+
+from src.model_core.embeddings import SinusoidalTimeEmbedding
+from src.model_core.layers import BipartiteEGNNConv
+
+class EquivariantFlowNet(nn.Module):
+    def __init__(
+            self,
+            hidden_dim,
+            num_ligand_classes,
+            num_protein_classes,
+            num_layers,
+            max_radius=12.0,
+            max_neighbors=1000,
+            num_rbf=128
+    ):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.max_radius = max_radius
+        self.num_gaussians = num_rbf
+        self.max_neighbors = max_neighbors
+
+        self.time_embedding = SinusoidalTimeEmbedding(hidden_dim)
+        self.time_mlp = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * 2),
+            nn.SiLU(),
+            nn.Linear(hidden_dim * 2, hidden_dim)
+        )
+        self.ligand_node_proj = nn.Linear(num_ligand_classes + hidden_dim, hidden_dim)
+        self.protein_node_proj = nn.Linear(num_protein_classes + hidden_dim, hidden_dim)
+
+        self.layers = nn.ModuleList([BipartiteEGNNConv(hidden_dim, num_gaussians=self.num_gaussians, cutoff=self.max_radius) for _ in range(num_layers)])
+        self.type_predictor = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, num_ligand_classes)
+        )
+
+    def forward(self, batch, t):
+        is_lig = batch.is_ligand
+        is_prot = ~is_lig
+
+        pos_ligand = batch.x0_pos[is_lig]
+        pos_protein = batch.pos[is_prot]
+
+        b_lig = batch.batch[is_lig]
+        b_prot = batch.batch[is_prot]
+
+        x_ligand = batch.x0_cat[is_lig]
+        x_protein = F.one_hot(batch.x[is_prot], num_classes=self.protein_node_proj.in_features - self.hidden_dim).float()
+
+        t_emb_batch = self.time_mlp(self.time_embedding(t))
+        t_emb_lig = t_emb_batch[b_lig]
+
+        h_ligand = self.ligand_node_proj(torch.cat([x_ligand, t_emb_lig], dim=-1))
+
+        t_emb_prot_zeros = torch.zeros((pos_protein.size(0), self.hidden_dim), device=pos_protein.device)
+        h_protein = self.protein_node_proj(torch.cat([x_protein, t_emb_prot_zeros], dim=-1))
+
+        edge_index_ll = radius_graph(
+            pos_ligand, 
+            r=1000.0, 
+            batch=b_lig, 
+            max_num_neighbors=self.max_neighbors,
+            loop=False
+        )
+
+        edge_index_pl = radius(
+            x=pos_protein, y=pos_ligand,
+            r=self.max_radius, batch_x=b_prot, batch_y=b_lig,
+            max_num_neighbors=self.max_neighbors
+        )
+
+        for layer in self.layers:
+            h_ligand = h_ligand + t_emb_lig
+
+            h_ligand, pos_ligand = layer(
+                h_lig=h_ligand, pos_lig=pos_ligand,
+                h_prot=h_protein, pos_prot=pos_protein,
+                edge_index_ll=edge_index_ll, edge_index_pl=edge_index_pl
+            )
+
+        type_logits = self.type_predictor(h_ligand)
+        x1_pred = pos_ligand
+
+        return x1_pred, type_logits```
+
+## FILE: ./src/inference/solver.py
+```
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+from torch_geometric.data import Data
+from torch.distributions.dirichlet import Dirichlet
+
+class EulerSolver:
+    def __init__(self, model: nn.Module, num_steps: int = 50):
+        self.model = model
+        self.num_steps = num_steps
+
+        self.empirical_n_dist = [0.001, 0.002, 0.005, 0.010, 0.018, 0.025, 0.035, 0.048, 0.060, 0.070,
+                                 0.078, 0.082, 0.080, 0.075, 0.068, 0.058, 0.048, 0.040, 0.032, 0.025,
+                                 0.020, 0.016, 0.012, 0.010, 0.008, 0.007, 0.006, 0.005, 0.004, 0.003,
+                                 0.002, 0.002, 0.002, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001]
+        self.n_range = np.arange(5, 5 + len(self.empirical_n_dist))
+        self.empirical_n_dist = np.array(self.empirical_n_dist) / sum(self.empirical_n_dist)
+
+    def sample_num_atoms(self):
+        return np.random.choice(self.n_range, p=self.empirical_n_dist)
+    
+    def compute_steric_potential(self, x_lig: torch.Tensor, x_prot: torch.Tensor):
+        """Сглаженный потенциал Леннард-Джонса (только отталкивание от белка)"""
+        diff_lp = x_lig.unsqueeze(1) - x_prot.unsqueeze(0)
+        dists_lp = torch.sqrt(torch.sum(diff_lp ** 2, dim=-1) + 1e-8)
+        
+        sigma = 3.0
+        epsilon = 1.0
+        alpha = 0.1
+        cutoff = 8.0
+        
+        r_sigma_6_lp = (dists_lp / sigma) ** 6
+        soft_term_lp = 1.0 / (alpha + r_sigma_6_lp)
+        repulsion_lp = 4.0 * epsilon * (soft_term_lp ** 2)
+        
+        mask_lp = (dists_lp < cutoff).float()
+        return torch.sum(repulsion_lp * mask_lp)
+    
+    def generate(self, protein_pos: torch.Tensor, protein_types: torch.Tensor, 
+                 num_ligand_atoms: int = None, guidance_scale: float = 1.0, 
+                 fixed_noise_pos: torch.Tensor = None, fixed_noise_cat: torch.Tensor = None,
+                 temperature: float = 1.0, ode_steps: int = None):
+        device = protein_pos.device
+        self.model.eval()
+
+        steps = ode_steps if ode_steps is not None else self.num_steps
+        dt = 1.0 / steps
+
+        if num_ligand_atoms is None:
+            if fixed_noise_pos is not None:
+                num_ligand_atoms = fixed_noise_pos.size(0)
+            else:
+                num_ligand_atoms = int(self.sample_num_atoms())
+
+        num_ligand_classes = self.model.type_predictor[-1].out_features
+
+        # Инициализация шума координат вокруг ЦЕНТРА кармана, а не глобального нуля
+        pocket_center = protein_pos.mean(dim=0, keepdim=True)
+        if fixed_noise_pos is not None:
+            x_t = fixed_noise_pos.clone()
+        else:
+            x_t = torch.randn((num_ligand_atoms, 3), device=device) * temperature
+            x_t = x_t - x_t.mean(dim=0, keepdim=True) + pocket_center
+
+        # Инициализация шума Дирихле для категорий
+        if fixed_noise_cat is not None:
+            h_t = fixed_noise_cat.clone()
+        else:
+            alpha_tensor = torch.full((num_ligand_classes,), 1.0, device=device)
+            h_t = Dirichlet(alpha_tensor).sample((num_ligand_atoms,))
+
+        N_tot = num_ligand_atoms + protein_pos.size(0)
+        is_ligand = torch.zeros(N_tot, dtype=torch.bool, device=device)
+        is_ligand[:num_ligand_atoms] = True
+
+        batch_idx = torch.zeros(N_tot, dtype=torch.long, device=device)
+        x_total = torch.zeros(N_tot, dtype=torch.long, device=device)
+        x_total[~is_ligand] = protein_types
+
+        pos_total = torch.zeros((N_tot, 3), device=device)
+        pos_total[~is_ligand] = protein_pos 
+
+        final_x1_pred = None
+        final_s_pred = None
+
+        for step in range(steps):
+            t_val = step / steps
+            t_batch = torch.tensor([[t_val]], device=device)
+
+            with torch.no_grad():
+                x0_cat_total = torch.zeros((N_tot, num_ligand_classes), device=device)
+                x0_cat_total[is_ligand] = h_t
+
+                x0_pos_total = torch.zeros((N_tot, 3), device=device)
+                x0_pos_total[is_ligand] = x_t
+                x0_pos_total[~is_ligand] = protein_pos
+
+                batch_data = Data(
+                    pos=pos_total, x0_pos=x0_pos_total, x=x_total,
+                    x0_cat=x0_cat_total, is_ligand=is_ligand, batch=batch_idx
+                )
+
+                x1_pred, s_pred = self.model(batch_data, t_batch)
+            
+            final_x1_pred = x1_pred.clone()
+            final_s_pred = s_pred.clone()
+
+            safe_dt = max(1.0 - t_val, 1e-3)
+            
+            # --- 1. Векторное поле для координат ---
+            v_pred = (x1_pred - x_t) / safe_dt
+
+            if guidance_scale > 0.0:
+                with torch.enable_grad():
+                    x_t_energy = x_t.detach().requires_grad_(True)
+                    x1_hat = x_t_energy + (1.0 - t_val) * v_pred.detach()
+                    steric_energy = self.compute_steric_potential(x1_hat, protein_pos)
+
+                    if steric_energy.item() > 0:
+                        physics_force = torch.autograd.grad(outputs=steric_energy, inputs=x_t_energy)
+                    else:
+                        physics_force = torch.zeros_like(x_t)
+
+                time_scale = t_val ** 2
+                f_norm = torch.sqrt(torch.sum(physics_force ** 2, dim=-1, keepdim=True) + 1e-8)
+                physics_force_clipped = physics_force * torch.clamp(10.0 / f_norm, max=1.0)
+                alpha_t = guidance_scale * time_scale if t_val > 0.2 else 0.0
+            else:
+                alpha_t = 0.0
+                physics_force_clipped = 0.0
+
+            guided_v = v_pred - alpha_t * physics_force_clipped
+            x_t = x_t + guided_v * dt
+
+            # --- 2. Векторное поле для типов атомов (Симплекс Дирихле) ---
+            x1_pred_probs = torch.softmax(s_pred, dim=-1)
+            v_cat = (x1_pred_probs - h_t) / safe_dt
+            h_next = h_t + v_cat * dt
+            
+            # Проекция на симплекс
+            h_next = torch.clamp(h_next, min=1e-7)
+            h_t = h_next / h_next.sum(dim=-1, keepdim=True)
+
+        final_type_indices = torch.argmax(final_s_pred, dim=-1)
+        x1_clean = final_x1_pred
+
+        return x1_clean, final_type_indices```
+
+## FILE: ./src/utils/reconstruct.py
+```
+import torch
+import numpy as np
+from rdkit import Chem
+from rdkit import rdBase
+from rdkit.Geometry import Point3D
+from typing import List, Optional
+
+try:
+    from rdkit.Chem import rdDetermineBonds
+except ImportError:
+    rdDetermineBonds = None
+
+try:
+    from rdkit.Chem import rdForceFieldHelpers
+except ImportError:
+    rdForceFieldHelpers = None
+
+def reconstruct_molecule(
+        pos: torch.Tensor,
+        atom_types_indices: torch.Tensor,
+        elements: List[int],
+        use_uff: bool = True,
+        soft_valence: bool = False
+) -> Optional[Chem.Mol]:
+    
+    blocker = rdBase.BlockLogs()
+    try:
+        pos_np = pos.detach().cpu().numpy()
+        types_np = atom_types_indices.detach().cpu().numpy()
+
+        mol = Chem.RWMol()
+        pt = Chem.GetPeriodicTable()
+
+        for type_idx in types_np:
+            idx = int(type_idx)
+            if idx < len(elements):
+                element_num = int(elements[idx])
+            else:
+                element_num = 6
+            mol.AddAtom(Chem.Atom(element_num))
+
+        if mol.GetNumAtoms() == 0:
+            return None
+
+        conf = Chem.Conformer(mol.GetNumAtoms())
+        for i, (x, y, z) in enumerate(pos_np):
+            conf.SetAtomPosition(i, Point3D(float(x), float(y), float(z)))
+        mol.AddConformer(conf)
+
+        bonds_determined = False
+        
+        if rdDetermineBonds is not None and not soft_valence:
+            try:
+                mol_copy = Chem.RWMol(mol)
+                rdDetermineBonds.DetermineBonds(mol_copy, charge=0)
+                mol = mol_copy
+                bonds_determined = True
+            except Exception:
+                pass
+
+        if not bonds_determined:
+            MAX_VALENCE = {1:1, 6: 4, 7: 3, 8: 2, 9: 1, 15: 5, 16: 6, 17: 1, 35: 1, 53: 1}
+            current_valence = {i: 0 for i in range(mol.GetNumAtoms())}
+            edges = []
+
+            for i in range(mol.GetNumAtoms()):
+                for j in range(i + 1, mol.GetNumAtoms()):
+                    dist = float(np.linalg.norm(pos_np[i] - pos_np[j]))
+                    rad_i = pt.GetRcovalent(mol.GetAtomWithIdx(i).GetAtomicNum())
+                    rad_j = pt.GetRcovalent(mol.GetAtomWithIdx(j).GetAtomicNum())
+                    
+                    margin = 0.25 if soft_valence else 0.15
+                    max_dist = rad_i + rad_j + margin
+                    
+                    if 0.4 < dist < max_dist:
+                        edges.append((dist, i, j))
+
+            edges.sort(key=lambda x: x[0])
+
+            for dist, i, j in edges:
+                atom_i_num = mol.GetAtomWithIdx(i).GetAtomicNum()
+                atom_j_num = mol.GetAtomWithIdx(j).GetAtomicNum()
+                
+                val_i = MAX_VALENCE.get(atom_i_num, 4)
+                val_j = MAX_VALENCE.get(atom_j_num, 4)
+
+                if current_valence[i] < val_i and current_valence[j] < val_j:
+                    if not mol.GetBondBetweenAtoms(i, j):
+                        mol.AddBond(i, j, Chem.rdchem.BondType.SINGLE)
+                        current_valence[i] += 1
+                        current_valence[j] += 1
+
+        try:
+            frags = Chem.GetMolFrags(mol, asMols=False)
+            if frags and len(frags) > 1:
+                largest_frag_indices = max(frags, key=len)
+                atoms_to_remove = [i for i in range(mol.GetNumAtoms()) if i not in largest_frag_indices]
+                for idx in sorted(atoms_to_remove, reverse=True):
+                    mol.RemoveAtom(idx)
+        except Exception:
+            pass
+
+        sanitize_flags = Chem.SANITIZE_ALL
+        if soft_valence:
+            sanitize_flags = Chem.SANITIZE_ALL ^ Chem.SANITIZE_PROPERTIES
+            
+        try:
+            Chem.SanitizeMol(mol, sanitizeOps=sanitize_flags)
+        except Exception:
+            if not soft_valence:
+                return None
+        
+        if use_uff and rdForceFieldHelpers is not None and mol.GetNumAtoms() > 0:
+            try:
+                mol_h = Chem.AddHs(mol, addCoords=True)
+                if rdForceFieldHelpers.MMFFHasAllMoleculeParams(mol_h):
+                    rdForceFieldHelpers.MMFFOptimizeMolecule(mol_h, maxIters=1000, nonBondedThresh=100.0)
+                    mol = Chem.RemoveHs(mol_h)
+                elif rdForceFieldHelpers.UFFHasAllMoleculeParams(mol_h):
+                    rdForceFieldHelpers.UFFOptimizeMolecule(mol_h, maxIters=1000)
+                    mol = Chem.RemoveHs(mol_h)
+                else:
+                    rdForceFieldHelpers.UFFOptimizeMolecule(mol, maxIters=1000)
+            except Exception:
+                pass
+
+        if hasattr(mol, "GetMol"):
+            return mol.GetMol()
+        return mol
+
+    except Exception as e:
+        print(f"Сбой реконструкции молекулы: {e}")
+        return None
+    finally:
+        del blocker```
+
+## FILE: ./src/utils/metrics.py
+```
+import sys
+import os
+import warnings
+from rdkit import Chem
+from rdkit.Chem import Descriptors, QED, rdMolDescriptors
+from typing import Dict, Any, Optional
+
+from src.oracles.vina import VinaOracle
+
+try:
+    from rdkit.Chem import RDConfig
+    sys.path.append(os.path.join(RDConfig.RDContribDir, 'SA_Score'))
+    import sascorer
+    HAS_SASCORER = True
+except ImportError:
+    HAS_SASCORER = False
+
+try:
+    from posebusters import PoseBusters
+    HAS_POSEBUSTERS = True
+except ImportError:
+    HAS_POSEBUSTERS = False
+
+_pb_instance = None
+def get_pb_instance():
+    global _pb_instance
+    if HAS_POSEBUSTERS and _pb_instance is None:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                _pb_instance = PoseBusters(config="mol_fast")
+        except Exception:
+            pass
+    return _pb_instance
+
+def calculate_metrics(mol: Chem.Mol, vina_oracle: Optional[VinaOracle] = None) -> Dict[str, Any]:
+    metrics: Dict[str, Any] = {
+        "QED": 0.0,
+        "SA": 10.0,
+        "Lipinski": 4,
+        "Vina": "N/A",
+        "PoseBusters": True
+    }
+
+    if mol is None:
+        metrics["PoseBusters"] = False
+        return metrics
+    
+    try:
+        metrics["QED"] = round(float(QED.qed(mol)), 3)
+    except Exception:
+        pass
+
+    if HAS_SASCORER:
+        try:
+            metrics["SA"] = round(float(sascorer.calculateScore(mol)), 3)
+        except Exception:
+            pass
+
+    try:
+        hbd = rdMolDescriptors.CalcNumHBD(mol)
+        hba = rdMolDescriptors.CalcNumHBA(mol)
+        mw = Descriptors.MolWt(mol)
+        logp = Descriptors.MolLogP(mol)
+
+        violations = 0
+        if hbd > 5: violations += 1
+        if hba > 10: violations += 1
+        if mw > 500: violations += 1
+        if logp > 5: violations += 1
+        metrics["Lipinski"] = violations
+    except Exception:
+        pass
+
+    if HAS_POSEBUSTERS:
+        try:
+            pb = get_pb_instance()
+            if pb is not None:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    df = pb.bust([mol])
+                    if not df.empty:
+                        bool_cols = df.select_dtypes(include=bool).columns
+                        if len(bool_cols) > 0:
+                            metrics["PoseBusters"] = bool(df[bool_cols].iloc[0].all())
+        except Exception:
+            metrics["PoseBusters"] = False
+
+    try:
+        ri = mol.GetRingInfo()
+        triangles = sum(1 for ring in ri.AtomRings() if len(ring) == 3)
+        squares = sum(1 for ring in ri.AtomRings() if len(ring) == 4)
+        
+        if triangles > 0 or squares > 1:
+            metrics["PoseBusters"] = False
+    except Exception:
+        pass
+
+    if vina_oracle is not None:
+        try:
+            score = vina_oracle.score(mol)
+            if score is not None:
+                metrics["Vina"] = score
+        except Exception:
+            pass
+
+    return metrics```
+
+## FILE: ./src/utils/atomic_features.py
+```
+import torch
+from rdkit import Chem
+
+def build_atom_mapping(elements_list: list):
+    atom_map = {element: idx for idx, element in enumerate(elements_list)}
+    unk_index = len(elements_list)
+    num_classes = len(elements_list) + 1  # +1 for UNK
+
+    return atom_map, unk_index, num_classes
+
+def get_atom_index(atom_key, atom_map: dict, unk_idx: int) -> int:
+    return atom_map.get(atom_key, unk_idx)
+
+def process_molecule(mol: Chem.Mol, atom_map: dict, unk_idx: int) -> torch.Tensor:
+    indices = []
+    coords = []
+    
+    conf = mol.GetConformer()
+
+    for i, atom in enumerate(mol.GetAtoms()):
+        atomic_num = atom.GetAtomicNum()
+        idx = atom_map.get(atomic_num, unk_idx)
+        indices.append(idx)
+
+        pos = conf.GetAtomPosition(i)
+        coords.append([pos.x, pos.y, pos.z])
+    
+    x_indices = torch.tensor(indices, dtype=torch.long)
+    x_coords = torch.tensor(coords, dtype=torch.float32)
+
+    return x_indices, x_coords
+
+def center_complex(ligand_pos: torch.Tensor, protein_pos: torch.Tensor):
+    center = protein_pos.mean(dim=0, keepdim=True)
+
+    centered_protein = protein_pos - center
+    centered_ligand = ligand_pos - center
+
+    return centered_ligand, centered_protein```
+
+## FILE: ./Dockerfile
+```
+FROM nvidia/cuda:12.9.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PIP_NO_CACHE_DIR=1
+ENV PIP_DEFAULT_TIMEOUT=1000
+
+RUN apt-get update && apt-get install -y \
+    python3.11 \
+    python3-pip \
+    git \
+    curl \
+    ca-certificates \
+    zstd \
+    libglib2.0-0 \
+    libxext6 \
+    libxrender-dev \
+    libsm6 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN ln -s /usr/bin/python3.11 /usr/local/bin/python && \
+    ln -s /usr/bin/python3.11 /usr/local/bin/python3
+
+RUN python -m pip install --upgrade pip
+
+RUN pip install torch==2.8.0 \
+    torchvision==0.23.0 \
+    torchaudio==2.8.0 \
+    --index-url https://download.pytorch.org/whl/cu129
+
+RUN pip install torch_geometric
+
+RUN pip install pyg_lib \
+    torch_scatter \
+    torch_cluster \
+    torch_spline_conv \
+    -f https://data.pyg.org/whl/torch-2.8.0+cu129.html
+
+RUN pip install huggingface_hub
+
+WORKDIR /workspace
+
+COPY entrypoint.sh /workspace/entrypoint.sh
+RUN chmod +x /workspace/entrypoint.sh
+ENTRYPOINT ["/workspace/entrypoint.sh"]```
+
+## FILE: ./PROJECT_DUMP.txt
+```
+```
+
+## FILE: ./service/api.py
+```
+import os
+import uvicorn
+import torch
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, Request
+
+from configs.service_config import get_settings, Settings
+from src.utils.atomic_features import build_atom_mapping
+from src.model_core.flow_model import EquivariantFlowNet
+from src.inference.solver import EulerSolver
+
+from src.schemas.api import GenerationRequest, GenerationResponse, get_generation_request
+from src.services.generation_pipeline import GenerationPipeline
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    
+    device_str = settings.preferred_device if torch.cuda.is_available() and settings.preferred_device == "cuda" else "cpu"
+    device = torch.device(device_str)
+
+    ligand_elements = [int(x) for x in settings.ligand_atoms]
+    prot_symbol_to_num = {"C": 6, "N": 7, "O": 8, "S": 16}
+    protein_elements = [prot_symbol_to_num.get(x, 6) for x in settings.protein_atoms]
+
+    _, _, num_lig_cls = build_atom_mapping(ligand_elements)
+    _, _, num_prot_cls = build_atom_mapping(protein_elements)
+    
+    model = EquivariantFlowNet(
+        hidden_dim=settings.hidden_dim,
+        num_ligand_classes=num_lig_cls,
+        num_protein_classes=num_prot_cls,
+        num_layers=settings.num_layers,
+        max_radius=settings.graph_radius,
+        max_neighbors=settings.max_neighbors,
+        num_rbf=settings.num_rbf
+    ).to(device)
+
+    if os.path.exists(settings.checkpoint_path):
+        checkpoint = torch.load(settings.checkpoint_path, map_location=device)
+        if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+            model.load_state_dict(checkpoint['model_state_dict'])
+        else:
+            model.load_state_dict(checkpoint)
+        print(f"Чекпоинт загружен из {settings.checkpoint_path}")
+    else:
+        print(f"ОШИБКА: Чекпоинт '{settings.checkpoint_path}' не найден. Модель инициализирована случайно!")
+
+    model.eval()
+    
+    solver = EulerSolver(model, num_steps=settings.num_steps_solver)
+
+    app.state.pipeline = GenerationPipeline(
+        solver=solver,
+        device=device,
+        settings=settings,
+        ligand_elements=ligand_elements,
+        protein_elements=protein_elements
+    )
+
+    yield
+
+    app.state.pipeline = None
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+def get_pipeline(request: Request) -> GenerationPipeline:
+    return request.app.state.pipeline
+
+settings_instance = get_settings()
+app = FastAPI(title=settings_instance.app_title, version=settings_instance.app_version, lifespan=lifespan)
+
+@app.post("/predict", response_model=GenerationResponse)
+async def predict(
+    file: UploadFile = File(...),
+    gen_req: GenerationRequest = Depends(get_generation_request),
+    pipeline: GenerationPipeline = Depends(get_pipeline)
+) -> GenerationResponse:
+    if not file.filename.endswith('.pdb'):
+        raise HTTPException(status_code=400, detail="Поддерживаются только .pdb файлы")
+    
+    try:
+         content = await file.read()
+         pdb_str = content.decode('utf-8')
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Ошибка при чтении файла: {str(e)}")
+
+    try:
+        results = pipeline.run(req=gen_req, pdb_str=pdb_str)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Внутренняя ошибка генерации: {str(e)}")
+
+    if not results:
+        message = "Не удалось сгенерировать молекулы, проходящие фильтры (Reject Sampling)."
+    else:
+        message = f"Успешно сгенерировано {len(results)} молекул."
+
+    return GenerationResponse(results=results, message=message)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=settings_instance.host, port=settings_instance.port, reload=False)```
+
+## FILE: ./make_perfect.py
+```
+from rdkit import Chem
+from rdkit.Chem import AllChem
+
+def flatten_rings_tethered(input_sdf, output_sdf):
+    # 1. Загружаем твою "сырую" сгенерированную молекулу (с кривыми кольцами)
+    mol = Chem.SDMolSupplier(input_sdf)[0]
+    if mol is None:
+        print(f"Ошибка загрузки {input_sdf}")
+        return
+        
+    # 2. Обязательно добавляем водороды для правильной геометрии
+    mol_h = Chem.AddHs(mol, addCoords=True)
+    
+    # 3. Инициализируем силовое поле MMFF94 (золотой стандарт для плоской органики)
+    mp = AllChem.MMFFGetMoleculeProperties(mol_h)
+    ff = AllChem.MMFFGetMoleculeForceField(mol_h, mp)
+    
+    if ff is not None:
+        # 4. СТАВИМ "ПРУЖИНЫ" (Tethered Constraints)
+        for i in range(mol_h.GetNumAtoms()):
+            # Привязываем только тяжелые атомы (водороды крутятся свободно)
+            if mol_h.GetAtomWithIdx(i).GetAtomicNum() > 1:
+                # maxDispl=0.3 разрешает атому сдвинуться максимум на 0.3 Ангстрема.
+                # Этого хватит, чтобы кольцо стало плоским, но молекула не улетела в стену белка!
+                ff.MMFFAddPositionConstraint(i, maxDispl=0.3, forceConstant=10.0)
+                
+        # 5. Запускаем аккуратную минимизацию
+        ff.Minimize(maxIts=1000)
+    
+    # 6. Убираем водороды и сохраняем идеальный результат
+    mol_final = Chem.RemoveHs(mol_h)
+    writer = Chem.SDWriter(output_sdf)
+    writer.write(mol_final)
+    writer.close()
+    print(f"Готово! Идеальная молекула сохранена в {output_sdf}")
+
+# Использование: напиши названия своих файлов
+flatten_rings_tethered("ligand_187.sdf", "perfect_ligand_187.sdf")
+flatten_rings_tethered("ligand_939.sdf", "perfect_ligand_939.sdf")```
+
+## FILE: ./.dockerignore
+```
+.git/
+__pycache__/
+venv/
+ui/
+configs/
+datasets/
+inference/
+model_core/
+scripts/
+service/
+training/
+utils/
+```
+
+## FILE: ./configs/config.yaml
+```
+defaults:
+  - _self_
+
+data:
+  ligand_atoms: ["6", "7", "8", "9", "15", "16", "17", "35", "53"] # C, N, O, F, P, S, Cl, Br, I
+  protein_atoms: ["C", "N", "O", "S"]
+  lmdb_path: "datasets/crossdocked/lmdb_dir"
+  split_file: "datasets/crossdocked/crossdocked_pocket10_pose_split.pt"
+  num_ligand_classes: 9
+  num_protein_classes: 4
+
+model:
+  checkpoint_path: "checkpoints/best_model.pt"
+  device: "cuda"
+  num_inference_steps: 20
+  hidden_dim: 128
+  num_layers: 6
+  graph_radius: 12.0
+  max_neighbors: 1000
+  num_rbf: 128
+
+training:
+  project_name: "EquiLigandFM"
+  batch_size: 64
+  epochs: 300
+  learning_rate: 3e-4
+  lambda_type: 5.0
+  val_check_interval: 10
+  
+inference:
+  box_size: 20.0
+  guidance_scale: 1.0```
+
+## FILE: ./configs/service_config.py
+```
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from functools import lru_cache
+
+class Settings(BaseSettings):
+    app_title: str = "EquiLigandFM API"
+    app_version: str = "0.1.0"
+    host: str = "0.0.0.0"
+    port: int = 8000
+
+    preferred_device: str = "cuda"
+
+    hidden_dim: int = 128
+    num_layers: int = 6
+    graph_radius: float = 12.0
+    max_neighbors: int = 1000
+    protein_atoms: list = ["C", "N", "O", "S"]
+    ligand_atoms: list = ["6", "7", "8", "9", "15", "16", "17", "35", "53"]
+    num_rbf: int = 128
+
+    checkpoint_path: str = "checkpoints/best_model.pt"
+    num_steps_solver: int = 50
+    guidance_scale: float = 1.0
+
+    max_protein_atoms_auto_center: int = 800
+    pocket_radius_angstrom: float = 20.0
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+@lru_cache()
+def get_settings() -> Settings:
+    return Settings()```
+
+## FILE: ./requirements.txt
+```
+fastapi==0.135.1
+hydra-core==1.3.2
+lmdb==1.7.5
+meeko==0.7.1
+numpy==2.4.3
+omegaconf==2.3.0
+pandas==2.3.3
+posebusters==0.6.5
+py3dmol==2.5.4
+pydantic==2.12.5
+rdkit==2025.9.6
+Requests==2.32.5
+stmol==0.0.9
+streamlit==1.55.0
+uvicorn==0.41.0
+vina==1.2.7
+gemmi==0.7.5
+wandb==0.25.1
+scipy==1.17.1
+torch_geometric==2.7.0
+pydantic_settings==2.13.1
+
+# --index-url https://download.pytorch.org/whl/cu129
+# torch==2.8.0
+# torchvision==0.23.0
+# torchaudio==2.8.0
+
+# -f https://data.pyg.org/whl/torch-2.8.0+cu129.html
+# pyg_lib
+# torch_scatter
+# torch_cluster
+# torch_spline_conv```
+
+## FILE: ./.env
+```
+GITHUB_TOKEN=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
+WANDB_API_KEY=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
+
+API_URL = "http://127.0.0.1:8000/predict"
+CHECKPOINT_PATH = "checkpoints/best_model.pt"
+NUM_STEPS_SOLVER = 50
+GUIDE_SCALE = 1.5
+PROTEIN_ATOMS = ["C", "N", "O", "S"]
+
+```
+
+## FILE: ./overfit.py
+```
+import torch
+import torch.nn.functional as F
+from torch_geometric.loader import DataLoader
+from tqdm import tqdm
+import wandb
+import os
+
+from src.dataloaders.lmdb_dataset import CrossDockedLMDBDataset
+from src.model_core.flow_model import EquivariantFlowNet
+from src.dataloaders.transforms import OptimalTransportNoiseTransform
+from src.training.loss import FlowMatchingLoss
+from src.training.flow import OTFlowMatcher
+from src.utils.atomic_features import build_atom_mapping
+
+def main():
+    wandb.init(project="EquiLigandFM", name="absolute_overfit")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"🚀 Запуск абсолютного оверфита на устройстве: {device}")
+
+    ligand_elements = [6, 7, 8, 9, 15, 16, 17, 35, 53]
+    protein_elements = [6, 7, 8, 16]
+
+    _, _, num_ligand_classes = build_atom_mapping(ligand_elements)
+    _, _, num_protein_classes = build_atom_mapping(protein_elements)
+    
+    hidden_dim = 128
+    ot_transform = OptimalTransportNoiseTransform(num_classes=num_ligand_classes)
+
+    split_path = 'datasets/crossdocked/crossdocked_pocket10_pose_split.pt'
+    try:
+        split_data = torch.load(split_path)
+        keys = split_data['train'][:1] if isinstance(split_data, dict) else split_data[:1]
+    except Exception as e:
+        print(f"⚠️ Ошибка чтения сплита: {e}. Используем dummy ключи.")
+        keys = [str(i).encode('ascii') for i in range(1)]
+
+    dataset = CrossDockedLMDBDataset(
+        db_path="datasets/crossdocked/lmdb_dir", keys=keys, 
+        ligand_elements=ligand_elements, protein_elements=protein_elements, transform=ot_transform
+    )
+    
+    loader = DataLoader(dataset, batch_size=1, shuffle=False)
+    batch = next(iter(loader)).to(device)
+    
+    print(f"📦 Батч загружен. Всего узлов: {batch.num_nodes}, Графов: {batch.num_graphs}")
+
+    pure_noise_pos = batch.x0_pos.clone()
+    pure_noise_cat = batch.x0_cat.clone()
+
+    model = EquivariantFlowNet(
+        hidden_dim=hidden_dim, num_ligand_classes=num_ligand_classes,
+        num_protein_classes=num_protein_classes, num_layers=6
+    ).to(device)
+
+    matcher = OTFlowMatcher(sigma_min=1e-4).to(device)
+    criterion = FlowMatchingLoss(cat_weight=2.0).to(device)
+    
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    
+    epochs = 1500
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+
+    model.train()
+    pbar = tqdm(range(epochs), desc="Overfitting")
+    
+    for epoch in pbar:
+        optimizer.zero_grad()
+
+        is_lig = batch.is_ligand
+        pos_1 = batch.pos[is_lig]
+        pos_0 = pure_noise_pos[is_lig] 
+        x_1 = F.one_hot(batch.x[is_lig], num_classes=num_ligand_classes).float()
+        x_0 = pure_noise_cat[is_lig]
+        b_lig = batch.batch[is_lig]
+
+        pos_t, x_t_type, t_batch = matcher(pos_1, pos_0, x_1, x_0, b_lig)
+
+        t_atoms_lig = t_batch[b_lig]
+
+        batch.x0_pos = pure_noise_pos.clone()
+        batch.x0_pos[is_lig] = pos_t
+        batch.x0_cat = pure_noise_cat.clone()
+        batch.x0_cat[is_lig] = x_t_type
+
+        x1_pred, type_logits = model(batch, t_batch)
+
+        loss_total, metrics = criterion(x1_pred, pos_1, type_logits, batch.x[is_lig], t_atoms_lig)
+
+        loss_total.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+        scheduler.step()
+
+        wandb.log({
+            "epoch": epoch, "loss_total": metrics["loss_total"], 
+            "loss_pos": metrics["loss_pos"], "loss_cat": metrics["loss_cat"], "lr": scheduler.get_last_lr()[0]
+        })
+
+        if epoch % 10 == 0:
+            pbar.set_postfix({"Loss": f"{metrics['loss_total']:.4f}", "Pos": f"{metrics['loss_pos']:.4f}"})
+
+    print("✅ Тест оверфита завершен.")
+    wandb.finish()
+
+    print("\n🧪 Запуск решателя ОДУ для проверки геометрии...")
+    from src.inference.solver import EulerSolver
+
+    b_idx = 0
+    mask_prot = (batch.batch == b_idx) & (~batch.is_ligand)
+    mask_lig = (batch.batch == b_idx) & batch.is_ligand
+
+    prot_pos = batch.pos[mask_prot]
+    prot_types = batch.x[mask_prot]
+    true_lig_pos = batch.pos[mask_lig]
+    true_lig_types = batch.x[mask_lig]
+
+    fixed_noise_pos = pure_noise_pos[mask_lig]
+    fixed_noise_cat = pure_noise_cat[mask_lig]
+
+    solver = EulerSolver(model, num_steps=50)
+
+    gen_lig_pos, gen_lig_types = solver.generate(
+        protein_pos=prot_pos, protein_types=prot_types, num_ligand_atoms=true_lig_pos.size(0),
+        guidance_scale=0.0, fixed_noise_pos=fixed_noise_pos, fixed_noise_cat=fixed_noise_cat
+    )
+
+    os.makedirs("outputs", exist_ok=True)
+    def save_xyz(filepath, pos, types_idx, elements_list):
+        atomic_symbols = {6: 'C', 7: 'N', 8: 'O', 9: 'F', 15: 'P', 16: 'S', 17: 'Cl', 35: 'Br', 53: 'I'}
+        with open(filepath, 'w') as f:
+            f.write(f"{pos.size(0)}\n\n")
+            for p, t_idx in zip(pos, types_idx):
+                idx = t_idx.item()
+                atom_num = elements_list[idx] if idx < len(elements_list) else 6
+                sym = atomic_symbols.get(atom_num, 'C')
+                f.write(f"{sym} {p[0]:.4f} {p[1]:.4f} {p[2]:.4f}\n")
+
+    save_xyz("outputs/val_protein.xyz", prot_pos, prot_types, protein_elements)
+    save_xyz("outputs/val_ligand_true.xyz", true_lig_pos, true_lig_types, ligand_elements)
+    save_xyz("outputs/val_ligand_gen.xyz", gen_lig_pos, gen_lig_types, ligand_elements)
+    
+    print("🎯 Успех! Сохранены файлы для PyMOL.")
+
+if __name__ == "__main__":
+    main()```
+
+## FILE: ./docker-compose.yaml
+```
+services:
+  train_node:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: 41tatchimi/equiligand-fm:latest
+    container_name: eqfm_training_run
+    shm_size: '32gb'
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    working_dir: /workspace
+    volumes:
+      - ./entrypoint.sh:/workspace/entrypoint.sh
+      - ./data:/workspace/data
+      - ./checkpoints:/workspace/checkpoints
+      - ./wandb:/workspace/wandb
+      - ~/.ssh/id_rsa:/root/.ssh/id_rsa
+      - ~/.ssh/id_rsa.pub:/root/.ssh/id_rsa.pub
+    env_file:
+      - .env
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - CUDA_LAUNCH_BLOCKING=0
+      - HYDRA_FULL_ERROR=1
+      - GITHUB_TOKEN=${GITHUB_TOKEN}
+      - WANDB_API_KEY=${WANDB_API_KEY}
+    entrypoint: ["/workspace/entrypoint.sh"]
+    command: ["python", "training/train_cluster.py"]```
+
+## FILE: ./entrypoint.sh
+```
+set -e
+
+cd /workspace
+
+echo "Setting SSH permissions..."
+mkdir -p /root/.ssh
+
+if [ -f /root/.ssh/id_rsa ]; then
+    chmod 600 /root/.ssh/id_rsa
+    ssh-keyscan github.com >> /root/.ssh/known_hosts 2>/dev/null
+fi
+
+if [ ! -d ".git" ]; then
+    echo "Cloning private repository..."
+    
+    if [ -z "$GITHUB_TOKEN" ]; then
+        echo "ERROR: GITHUB_TOKEN is not set! Please check your .env file."
+        exit 1
+    fi
+    
+    git clone "https://${GITHUB_TOKEN}@github.com/TatchiMi41/EquiLigandFM.git" temp_repo
+
+    shopt -s dotglob
+    cp -r temp_repo/* .
+    shopt -u dotglob
+
+    rm -rf temp_repo
+else
+    echo "Repository exists, pulling latest changes..."
+    git pull
+fi
+
+if [ -f "requirements.txt" ]; then
+    echo "Installing project dependencies from requirements.txt..."
+    pip install --ignore-installed --no-cache-dir -r requirements.txt 
+fi
+
+if [ ! -d "datasets/crossdocked" ]; then
+    echo "Downloading dataset from HuggingFace..."
+python <<EOF
+from huggingface_hub import hf_hub_download
+hf_hub_download(
+    repo_id="TacthiMi/crossdocked_eqfm",
+    filename="dataset.tar.zst",
+    local_dir="datasets/crossdocked",
+    repo_type="dataset",
+    local_dir_use_symlinks=False
+)
+EOF
+
+    echo "Extracting dataset..."
+    tar --use-compress-program=unzstd -xf datasets/crossdocked/dataset.tar.zst -C /workspace
+    echo "Dataset extracted."
+else
+    echo "Dataset already exists, skipping download."
+fi
+
+echo "Starting container command..."
+exec "$@"```
+
+## FILE: ./ui/local_app.py
+```
+import streamlit as st
+import requests
+import py3Dmol
+from stmol import showmol
+import pandas as pd
+import io
+
+API_URL = "http://127.0.0.1:8000/predict"
+
+st.set_page_config(page_title="EquiLigandFM", layout="wide", page_icon="🧬")
+st.title("EquiLigandFM: Generative SBDD")
+st.markdown("**Метод:** Equivariant Flow Matching | **Пайплайн:** Generate-and-Filter")
+
+if "results" not in st.session_state:
+    st.session_state.results = []
+if "pdb_content" not in st.session_state:
+    st.session_state.pdb_content = ""
+if "center_x" not in st.session_state:
+    st.session_state.center_x = 0.0
+if "center_y" not in st.session_state:
+    st.session_state.center_y = 0.0
+if "center_z" not in st.session_state:
+    st.session_state.center_z = 0.0
+if "use_center" not in st.session_state:
+    st.session_state.use_center = False
+
+with st.sidebar:
+    st.header("1. Мишень (Белок)")
+    uploaded_file = st.file_uploader("Загрузите файл белка/кармана в формате PDB", type=["pdb"])
+
+    st.header("2. Координаты кармана")
+    use_center = st.checkbox("Задать координаты вручную", value=False)
+    center_x = st.number_input("Target X", value=0.0, step=0.1, disabled=not use_center)
+    center_y = st.number_input("Target Y", value=0.0, step=0.1, disabled=not use_center)
+    center_z = st.number_input("Target Z", value=0.0, step=0.1, disabled=not use_center)
+
+    st.header("3. Размер лиганда и размер батча")
+    auto_lig_size = st.checkbox("Определить размер автоматически", value=True)
+    if auto_lig_size:
+        num_atoms = None
+        st.info("Количество атомов лиганда будет выбрано случайно из эмпирического распределения (обычно 15-35).")
+    else:
+        num_atoms = st.slider("Точное количество тяжелых атомов", min_value=5, max_value=60, value=25)
+
+    batch_size = st.slider("Количество молекул для генерации (Батч)", min_value=1, max_value=1000, value=1)
+
+st.markdown("### Настройка пайплайна генерации")
+
+col_params1, col_params2, col_params3 = st.columns(3)
+
+with col_params1:
+    with st.expander("⚙️ Генерация (ODE & FM)"):
+        ode_steps = st.slider("Шаги интегратора (ODE)", min_value=10, max_value=150, value=50, step=10)
+        guidance_scale = st.slider("Guidance Scale (Стерика)", min_value=0.0, max_value=5.0, value=1.0, step=0.1)
+        temperature = st.slider("Шум сэмплинга (Температура)", min_value=0.1, max_value=2.0, value=1.0, step=0.1)
+
+with col_params2:
+    with st.expander("🧪 Пост-процессинг"):
+        use_uff = st.checkbox("UFF релаксация (RDkit)", value=True, help="Исправляет геометрию лиганда после генерации.")
+        soft_valence = st.checkbox("Мягкие потенциалы (Soft Valence)", value=False, help="Позволяет собирать молекулы даже при небольших ошибках валентности")
+
+with col_params3:
+    with st.expander("Фильтрация"):
+        reject_sampling = st.checkbox("Отбраковывать неудачные генерации", value=False, help="Если включено, молекулы с ошибками валидации будут отбраковываться и не отображаться.")
+        max_attempts = st.number_input("Макс. попыток генерации", min_value=1, max_value=100000000, value=10, disabled=not reject_sampling, help="Макс. количество попыток генерации для каждой молекулы в случае отбраковки.")
+
+        st.markdown("**Пороги фильтрации:**")
+        use_posebusters = st.checkbox("PoseBusters (Проверка геометрии)", value=False)
+        vina_threshold = st.slider("Max Vina Score (kcal/mol)", min_value=-15.0, max_value=0.0, value=-7.0, step=0.05, help="Чем отрицательнее, тем лучше. Отбрасываются молекулы с энергией ВЫШЕ (хуже) этого значения.")
+        qed_threshold = st.slider("Min QED Score (Drug-likeness)", min_value=0.0, max_value=1.0, value=0.4, step=0.05)
+        sa_threshold = st.slider("Max Synthetic Accessibility (SA)", min_value=1.0, max_value=10.0, value=4.0, step=0.5)
+        lipinski_max = st.selectbox("Макс. кол-во нарушений правила Липински", options=[0, 1, 2, 3, 4], index=1)
+
+st.markdown("---")
+
+generate_btn = st.button("Сгенерировать лиганд", type="primary", use_container_width=True)
+
+if uploaded_file and generate_btn:
+    pdb_content = uploaded_file.getvalue().decode("utf-8")
+    
+    with st.spinner("Запуск пайплайна... Это может занять время, если включен докинг."):
+        files = {"file": (uploaded_file.name, uploaded_file.getvalue())}
+        data = {
+            "batch_size": batch_size,
+            "ode_steps": ode_steps,
+            "guidance_scale": guidance_scale,
+            "temperature": temperature,
+            "use_uff": use_uff,
+            "soft_valence": soft_valence,
+            "reject_sampling": reject_sampling,
+            "max_attempts": max_attempts,
+            "use_posebusters": use_posebusters,
+            "vina_threshold": vina_threshold,
+            "qed_threshold": qed_threshold,
+            "sa_threshold": sa_threshold,
+            "lipinski_max": lipinski_max
+        }
+        if use_center:
+            data.update({"center_x": center_x, "center_y": center_y, "center_z": center_z})
+        if not auto_lig_size and num_atoms is not None:
+            data.update({"num_ligand_atoms": num_atoms})
+
+        try:
+            response = requests.post(API_URL, files=files, data=data)
+
+            if response.status_code == 200:
+                response_data = response.json()
+                
+                st.session_state.results = response_data.get("results", [])
+                st.session_state.pdb_content = pdb_content
+                st.session_state.center_x = center_x
+                st.session_state.center_y = center_y
+                st.session_state.center_z = center_z
+                st.session_state.use_center = use_center
+                
+                if not st.session_state.results:
+                    st.warning("Не удалось сгенерировать молекулы, проходящие фильтры. Попробуйте увеличить количество попыток или ослабить пороги фильтрации.")
+                else:
+                    st.success(f"Успешно сгенерировано молекул: {len(st.session_state.results)}")
+            else:
+                st.error(f"Ошибка сервера: {response.status_code} - {response.text}")
+        except Exception as e:
+            st.error(f"Ошибка подключения к API: {str(e)}")
+
+if st.session_state.results and st.session_state.pdb_content:
+    results = st.session_state.results
+    pdb_content = st.session_state.pdb_content
+
+    tab_viz, tab_metrics = st.tabs(["3D Визуализация", "Метрики"])
+
+    with tab_viz:
+        mol_idx = 0
+        if len(results) > 1:
+            mol_options = [f"Лиганд №{i+1} (Vina: {r.get('metrics', {}).get('Vina', 'N/A')})" for i, r in enumerate(results)]
+            selected_mol_label = st.selectbox("Выберите молекулу для визуализации", options=mol_options)
+            mol_idx = mol_options.index(selected_mol_label)
+        
+        sdf_result = results[mol_idx].get("sdf_content", "")
+
+        view = py3Dmol.view(width=800, height=500)
+        view.addModel(pdb_content, "pdb")
+        view.setStyle({"cartoon": {"color": "white", "opacity": 0.5}})
+        
+        if sdf_result:
+            view.addModel(sdf_result, "sdf")
+            view.setStyle({"model": -1}, {"stick": {"colorscheme": "greenCarbon", "radius": 0.15}, "sphere": {"colorscheme": "greenCarbon", "radius": 0.4}})
+        
+        if st.session_state.use_center:
+            view.addSphere({"center": {"x": st.session_state.center_x, "y": st.session_state.center_y, "z": st.session_state.center_z}, "radius": 4.0, "color": "red", "opacity": 0.3})
+        
+        view.zoomTo()
+        showmol(view, height=500, width=800)
+
+        if sdf_result:
+            st.download_button(
+                label="Скачать текущий SDF",
+                data=sdf_result,
+                file_name=f"ligand_{mol_idx+1}.sdf",
+                key="btn_download_single"
+            )
+    
+    with tab_metrics:
+        df_data = []
+        all_sdfs = ""
+        for i, r in enumerate(results):
+            row = {"ID": f"Ligand_{i+1}", "Atoms": r.get("num_atoms", 0)}
+            row.update(r.get("metrics", {}))
+            df_data.append(row)
+            all_sdfs += r.get("sdf_content", "") + "\n$$$$\n"
+        
+        df = pd.DataFrame(df_data)
+        st.dataframe(df, use_container_width=True)
+
+        csv_buffer = io.BytesIO()
+        df.to_csv(csv_buffer, index=False)
+
+        col_dl1, col_dl2 = st.columns(2)
+        with col_dl1:
+            st.download_button("Скачать метрики (CSV)", data=csv_buffer.getvalue(), file_name="metrics.csv", mime="text/csv")
+        with col_dl2:
+            st.download_button("Скачать все лиганды (SDF)", data=all_sdfs, file_name="all_ligands.sdf")
+elif not uploaded_file:
+    st.info("Пожалуйста, загрузите PDB файл мишени в боковой панели, чтобы начать работу.")```
+
+## FILE: ./.gitignore
+```
+.env
+venv/
+__pycache__/
+*.pyc
+crossdocked/
+wandb/
+outputs/
+entrypoint.sh```

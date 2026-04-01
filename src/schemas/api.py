@@ -8,7 +8,7 @@ class GenerationRequest(BaseModel):
     center_z: Optional[float] = None
     num_ligand_atoms: Optional[int] = None
 
-    batch_size: int = Field(default=1, ge=1, le=20)
+    batch_size: int = Field(default=1, ge=1, le=1000)
     ode_steps: int = Field(default=50, ge=10, le=150)
     guidance_scale: float = Field(default=1.0, ge=0.0)
     temperature: float = Field(default=1.0, gt=0.0)
