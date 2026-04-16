@@ -46,7 +46,7 @@ class EulerSolver:
         soft_term = 1.0 / (alpha + r_sigma_6)
         lj_energy = 4.0 * epsilon * (soft_term ** 2 - soft_term)
 
-        mask = (dists < cutoff).float
+        mask = (dists_lp < cutoff).float
         return torch.sum(lj_energy * mask)
     
     def generate(self, protein_pos: torch.Tensor, protein_types: torch.Tensor, 

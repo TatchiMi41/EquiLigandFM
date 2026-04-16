@@ -44,7 +44,7 @@ class GenerationPipeline:
             center = ((min_coords + max_coords) / 2.0).unsqueeze(0)
 
         dists = torch.norm(protein_pos - center, dim=-1)
-        pocket_radius = getattr(self.settings, "pocket_radius_angstrom", 20.0)
+        pocket_radius = getattr(self.settings, "pocket_radius_angstrom", 10.0)
         pocket_mask = dists <= pocket_radius
 
         if pocket_mask.sum() == 0:
@@ -53,7 +53,9 @@ class GenerationPipeline:
         pocket_pos = protein_pos[pocket_mask]
         pocket_indices = protein_indices[pocket_mask]
 
-        pocket_pos_centered = (pocket_pos - center).to(self.device)
+        pocket_center = pocket_pos.mean(dim=0, keepdim=True)
+        # Центрируем карман относительно ЕГО СОБСТВЕННОГО центра
+        pocket_pos_centered = (pocket_pos - pocket_center).to(self.device)
         pocket_indices = pocket_indices.to(self.device)
 
         center_coords = center.squeeze(0).tolist()
@@ -81,7 +83,7 @@ class GenerationPipeline:
                         ode_steps=req.ode_steps
                     )
 
-                    gen_pos = gen_pos + center.to(self.device)
+                    gen_pos = gen_pos + pocket_center.to(self.device)
 
                     mol = reconstruct_molecule(
                         pos=gen_pos,

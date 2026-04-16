@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     num_steps_solver: int = 50
     guidance_scale: float = 1.0
 
-    max_protein_atoms_auto_center: int = 800
+    max_protein_atoms_auto_center: int = 1000
     pocket_radius_angstrom: float = 20.0
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

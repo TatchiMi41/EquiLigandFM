@@ -30,9 +30,9 @@ with st.sidebar:
 
     st.header("2. Координаты кармана")
     use_center = st.checkbox("Задать координаты вручную", value=False)
-    center_x = st.number_input("Target X", value=0.0, step=0.1, disabled=not use_center)
-    center_y = st.number_input("Target Y", value=0.0, step=0.1, disabled=not use_center)
-    center_z = st.number_input("Target Z", value=0.0, step=0.1, disabled=not use_center)
+    center_x = st.number_input("Target X", value=0.000, step=0.001, format="%.3f", disabled=not use_center)
+    center_y = st.number_input("Target Y", value=0.000, step=0.001, format="%.3f", disabled=not use_center)
+    center_z = st.number_input("Target Z", value=0.000, step=0.001, format="%.3f", disabled=not use_center)
 
     st.header("3. Размер лиганда и размер батча")
     auto_lig_size = st.checkbox("Определить размер автоматически", value=True)
@@ -42,7 +42,7 @@ with st.sidebar:
     else:
         num_atoms = st.slider("Точное количество тяжелых атомов", min_value=5, max_value=60, value=25)
 
-    batch_size = st.slider("Количество молекул для генерации (Батч)", min_value=1, max_value=20, value=1)
+    batch_size = st.slider("Количество молекул для генерации (Батч)", min_value=1, max_value=2000, value=1)
 
 st.markdown("### Настройка пайплайна генерации")
 

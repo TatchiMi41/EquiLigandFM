@@ -112,17 +112,53 @@ def reconstruct_molecule(
         
         if use_uff and rdForceFieldHelpers is not None and mol.GetNumAtoms() > 0:
             try:
+                # Добавляем водороды
                 mol_h = Chem.AddHs(mol, addCoords=True)
+                ff = None
+                
+                # --- Параметры гармонического потенциала ---
+                max_displacement = 0.15  # Допускаем смещение до 0.15 Ангстрем для снятия напряжения
+                force_constant = 50.0    # Физически адекватная жесткость (ккал/моль/Å^2)
+                
+                # Собираем индексы только тяжелых атомов (Z > 1)
+                heavy_atom_indices = [
+                    i for i in range(mol_h.GetNumAtoms()) 
+                    if mol_h.GetAtomWithIdx(i).GetAtomicNum() > 1
+                ]
+                
+                # 1. Попытка использовать MMFF94
                 if rdForceFieldHelpers.MMFFHasAllMoleculeParams(mol_h):
-                    rdForceFieldHelpers.MMFFOptimizeMolecule(mol_h, maxIters=1000, nonBondedThresh=100.0)
-                    mol = Chem.RemoveHs(mol_h)
+                    mmff_props = rdForceFieldHelpers.MMFFGetMoleculeProperties(mol_h)
+                    ff = rdForceFieldHelpers.MMFFGetMoleculeForceField(mol_h, mmff_props, nonBondedThresh=100.0)
+                    if ff is not None:
+                        for i in heavy_atom_indices:
+                            ff.MMFFAddPositionConstraint(i, max_displacement, force_constant)
+                            
+                # 2. Фолбэк на UFF
                 elif rdForceFieldHelpers.UFFHasAllMoleculeParams(mol_h):
-                    rdForceFieldHelpers.UFFOptimizeMolecule(mol_h, maxIters=1000)
-                    mol = Chem.RemoveHs(mol_h)
+                    ff = rdForceFieldHelpers.UFFGetMoleculeForceField(mol_h)
+                    if ff is not None:
+                        for i in heavy_atom_indices:
+                            ff.UFFAddPositionConstraint(i, max_displacement, force_constant)
+                            
+                # 3. Крайний случай: UFF без явных водородов
                 else:
-                    rdForceFieldHelpers.UFFOptimizeMolecule(mol, maxIters=1000)
-            except Exception:
-                pass
+                    ff = rdForceFieldHelpers.UFFGetMoleculeForceField(mol)
+                    if ff is not None:
+                        for i in range(mol.GetNumAtoms()):
+                            ff.UFFAddPositionConstraint(i, max_displacement, force_constant)
+
+                # Выполнение минимизации энергии
+                if ff is not None:
+                    ff.Initialize()
+                    # Увеличиваем число итераций, так как водородам нужно время на релаксацию
+                    ff.Minimize(maxIts=2000) 
+                    
+                    if ff.NumPoints() == mol_h.GetNumAtoms():
+                        mol = Chem.RemoveHs(mol_h)
+                        
+            except Exception as e:
+                print(f"Сбой релаксации с позиционными ограничениями: {e}")
 
         if hasattr(mol, "GetMol"):
             return mol.GetMol()

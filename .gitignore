@@ -6,3 +6,4 @@ crossdocked/
 wandb/
 outputs/
 entrypoint.sh
+PROJECT_DUMP.txt
