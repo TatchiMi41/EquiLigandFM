@@ -114,3 +114,18 @@ EquiLigandFM/
 ├── docker-compose.yaml      # Оркестрация обучающего контейнера с пробросом GPU
 └── requirements.txt         # Зависимости проекта
 ```
+
+## 📄 Лицензия (License)
+
+Этот проект распространяется по принципам Open Source под двойной лицензией:
+
+* **Исходный код** (скрипты обучения, архитектура EGNN, API и UI) лицензирован под **GNU General Public License v3.0** — подробности см. в файле [LICENSE-GPL](LICENSE-GPL).
+* **Веса модели** (чекпоинты в `checkpoints/`) лицензированы под **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)** — подробности см. в файле [LICENSE-WEIGHTS](LICENSE-WEIGHTS).
+
+---
+*English summary:*
+This project is dual-licensed:
+* **Code** is under [GNU GPLv3](LICENSE-GPL).
+* **Model Weights / Checkpoints** are under [CC BY-SA 4.0](LICENSE-WEIGHTS).
+
+If you modify or build upon this model, you must distribute your contributions under the same open-source terms.
