@@ -4,7 +4,7 @@
 
 [![Tech Stack](https://img.shields.io/badge/Stack-PyTorch%20%7C%20PyG%20%7C%20FastAPI%20%7C%20Streamlit-blue)](#-технологический-стек)
 
-## 📌 Основные возможности (Key Features)
+## Основные возможности (Key Features)
 - **Эквивариантное Flow Matching (Continuous Normalizing Flows)**: Диффузионно-подобная генерация 3D-координат и атомных типов через решение обыкновенных дифференциальных уравнений (ODE Euler Solver) с явным сохранением E(3)-эквивариантности.
 - **Двудольная EGNN-архитектура (Bipartite EGNN Conv)**: Эффективное моделирование межатомных взаимодействий "белок-лиганд" и "лиганд-лиганд" без необходимости построения полносвязного графа комплексной структуры.
 - **Пайплайн Reject Sampling & Post-Processing**: Автоматическая UFF-релаксация геометрии в RDKit, сборка молекулярного графа с учетом валентностей и многоуровневая фильтрация генератов (PoseBusters, QED, Synthetic Accessibility, правила Липински).
@@ -12,13 +12,13 @@
 - **REST API на FastAPI**: Асинхронный микросервис с обработкой PDB-файлов, настраиваемыми параметрами интегратора и генерацией молекулярных файлов формата SDF.
 - **Интерактивный UI на Streamlit**: Веб-интерфейс с 3D-визуализацией комплексов (py3Dmol / stmol), пользовательской настройкой координат кармана связывания и экспортом метрик в CSV.
 
-## 🛠 Технологический стек
+## Технологический стек
 - **Язык / Фреймворк**: Python 3.11, PyTorch 2.8, PyTorch Geometric (PyG), FastAPI, Streamlit, Hydra (OmegaConf)
 - **База данных / Хранилище**: LMDB (Lightning Memory-Mapped Database для быстрого I/O граф-структур)
 - **Библиотеки и утилиты**: RDKit, Meeko, AutoDock Vina, PoseBusters, Gemmi, Py3Dmol, SciPy, Pandas, WandB, Pydantic v2
 - **Инфраструктура / CI/CD**: Docker (CUDA 12.9 Runtime Base Image), Docker Compose (с поддержкой NVIDIA GPU Device Reservations)
 
-## 🚀 Быстрый старт
+## Быстрый старт
 
 ### Требования (Prerequisites)
 - **Python**: 3.11+
@@ -92,7 +92,7 @@
      docker-compose up --build
      ```
 
-## 📂 Структура проекта
+## Структура проекта
 
 ```text
 EquiLigandFM/
@@ -115,7 +115,7 @@ EquiLigandFM/
 └── requirements.txt         # Зависимости проекта
 ```
 
-## 📄 Лицензия (License)
+## Лицензия (License)
 
 Этот проект распространяется по принципам Open Source под двойной лицензией:
 
